@@ -9,11 +9,88 @@ import type {
   ExtensionContext,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import autoRouter, {
+import autoRouterExtension, {
   AUTO_ROUTER_COMPACTION_EVENT,
+  type AutoRouterDependencies,
   escapeTableCell,
+  isFirstMeaningfulSessionTurn,
+  linearIssueIds,
+  referencesLinearIssue,
 } from "../extensions/auto-router.ts";
+import { classifyTurnComplexity } from "../extensions/auto-router-classify.ts";
 import type { AutoRouterSettings } from "../extensions/auto-router-settings.ts";
+
+async function autoRouter(
+  pi: ExtensionAPI,
+  dependencies: Partial<AutoRouterDependencies> = {},
+): Promise<void> {
+  await autoRouterExtension(pi, {
+    classifyFirstTurn:
+      dependencies.classifyFirstTurn ??
+      (async ({ ctx, model, prompt, images, reasoningEffort }) =>
+        await classifyTurnComplexity(
+          ctx.modelRegistry,
+          model,
+          prompt,
+          Boolean(images?.length),
+          reasoningEffort,
+        )),
+  });
+}
+
+test("Linear issue detection requires an explicit Linear signal", () => {
+  expect(referencesLinearIssue("implement ENG-123")).toBe(false);
+  expect(linearIssueIds("implement ENG-123")).toEqual([]);
+  expect(
+    referencesLinearIssue(
+      "https://linear.app/vessup/issue/eng-123/implement-routing",
+    ),
+  ).toBe(true);
+  expect(referencesLinearIssue("list my Linear issues")).toBe(true);
+  expect(linearIssueIds("list my Linear issues")).toEqual([]);
+  expect(
+    linearIssueIds(
+      "Linear issues: eng-123 and ENG-124 without regressing HTTP-404 handling",
+    ),
+  ).toEqual(["ENG-123", "ENG-124"]);
+  expect(
+    linearIssueIds("/skill:linear-cli OPS-7 while preserving UTF-8 input"),
+  ).toEqual(["OPS-7"]);
+  expect(
+    linearIssueIds("Implement Linear tickets: ENG-123 and ENG-124"),
+  ).toEqual(["ENG-123", "ENG-124"]);
+  for (const prompt of [
+    "upgrade CLAUDE-SONNET-4-5",
+    "handle HTTP-404",
+    "audit CVE-2024",
+    "decode UTF-8 input",
+  ]) {
+    expect(linearIssueIds(prompt)).toEqual([]);
+    expect(referencesLinearIssue(prompt)).toBe(false);
+  }
+});
+
+test("first-turn detection ignores router metadata but not conversation context", () => {
+  expect(isFirstMeaningfulSessionTurn([])).toBe(true);
+  expect(
+    isFirstMeaningfulSessionTurn([
+      {
+        type: "custom",
+        customType: "vessup:auto-router:active",
+        data: { enabled: true },
+      },
+      { type: "model_change", provider: "auto", modelId: "auto" },
+    ]),
+  ).toBe(true);
+  for (const type of [
+    "message",
+    "custom_message",
+    "compaction",
+    "branch_summary",
+  ]) {
+    expect(isFirstMeaningfulSessionTurn([{ type }])).toBe(false);
+  }
+});
 
 test("escapeTableCell neutralizes both pipes and line breaks, so one bad reply can't break the rest of the table", () => {
   expect(escapeTableCell("a | b")).toBe("a \\| b");
@@ -212,6 +289,7 @@ function fakeCtx(options: {
   model?: Model<Api>;
   thinkingLevel?: string;
   entries?: unknown[];
+  sessionId?: string;
 }) {
   const notifications: Array<{ message: string; type?: string }> = [];
   const modelRef = options.currentModel ?? { value: options.model };
@@ -226,8 +304,15 @@ function fakeCtx(options: {
     thinkingLevel: options.thinkingLevel,
     modelRegistry: options.modelRegistry,
     sessionManager: {
-      getSessionId: () => "session-1",
-      getEntries: () => options.entries ?? [],
+      getSessionId: () => options.sessionId ?? "session-1",
+      getEntries: () =>
+        options.entries ?? [
+          { type: "message", message: { role: "assistant" } },
+        ],
+      getBranch: () =>
+        options.entries ?? [
+          { type: "message", message: { role: "assistant" } },
+        ],
     },
     ui: {
       notify: (message: string, type?: string) => notifications.push({ message, type }),
@@ -729,6 +814,402 @@ test("before_agent_start self-heals into the correct pinned tier when ctx.model 
   expect(fake.thinkingLevelCalls).toEqual(["max"]);
 });
 
+test("the first turn defers routing until expanded skills reach the full classifier agent", async () => {
+  const medium = model("prov", "medium-model");
+  const high = model("prov", "high-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+      high: { models: [{ provider: "prov", id: "high-model" }] },
+    },
+  });
+
+  const fullPrompts: string[] = [];
+  const requiredIssueContext: boolean[] = [];
+  const allowedIssueIds: string[][] = [];
+  let fastCalls = 0;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async ({
+      prompt,
+      requiresIssueContext,
+      allowedIssueIds: allowed,
+    }) => {
+      fullPrompts.push(prompt);
+      requiredIssueContext.push(requiresIssueContext === true);
+      allowedIssueIds.push(allowed ?? []);
+      return { level: "high", reply: "high", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({
+    models: [medium, high],
+    classify: () => {
+      fastCalls += 1;
+      return "medium";
+    },
+  });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire(
+    "input",
+    { text: "/skill:linear-cli ENG-123", source: "interactive" },
+    ctx,
+  );
+
+  expect(fake.setModelCalls).toEqual([]);
+  expect(fullPrompts).toEqual([]);
+  await fake.fire(
+    "before_agent_start",
+    {
+      prompt:
+        "Loaded Linear skill instructions. Read ENG-123 and implement its acceptance criteria.",
+    },
+    ctx,
+  );
+
+  expect(fullPrompts).toEqual([
+    "Loaded Linear skill instructions. Read ENG-123 and implement its acceptance criteria.",
+  ]);
+  expect(fastCalls).toBe(0);
+  expect(requiredIssueContext).toEqual([true]);
+  expect(allowedIssueIds).toEqual([["ENG-123"]]);
+  expect(fake.setModelCalls).toEqual([high]);
+});
+
+test("a first-turn Linear request without an issue ID does not require issue lookup", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  const requests: Array<{
+    requiresIssueContext: boolean;
+    allowedIssueIds: string[];
+  }> = [];
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async ({ requiresIssueContext, allowedIssueIds }) => {
+      requests.push({
+        requiresIssueContext: requiresIssueContext === true,
+        allowedIssueIds: allowedIssueIds ?? [],
+      });
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire(
+    "input",
+    {
+      text: "/skill:linear-cli draft a new issue",
+      source: "interactive",
+    },
+    ctx,
+  );
+  await fake.fire(
+    "before_agent_start",
+    { prompt: "Loaded Linear skill instructions. Draft a new issue." },
+    ctx,
+  );
+
+  expect(requests).toEqual([
+    { requiresIssueContext: false, allowedIssueIds: [] },
+  ]);
+  expect(fake.setModelCalls).toEqual([medium]);
+});
+
+test("an explicit model selection wins while first-turn classification is running", async () => {
+  const medium = model("prov", "medium-model");
+  const manual = model("prov", "manual-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium, manual] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire("input", { text: "do the work", source: "interactive" }, ctx);
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "do the work" },
+    ctx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  fake.currentModel.value = manual;
+  await fake.fire(
+    "model_select",
+    {
+      model: manual,
+      previousModel: AUTO_PLACEHOLDER,
+      source: "set",
+    },
+    ctx,
+  );
+  releaseClassification();
+  await routing;
+
+  expect(fake.currentModel.value).toBe(manual);
+  expect(fake.setModelCalls).toEqual([]);
+});
+
+test("a pinned Auto selection wins while adaptive first-turn classification is running", async () => {
+  const medium = model("prov", "medium-model");
+  const high = model("prov", "high-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+      high: { models: [{ provider: "prov", id: "high-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium, high] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire("input", { text: "do the work", source: "interactive" }, ctx);
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "do the work" },
+    ctx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  const highPlaceholder = pinnedPlaceholder("high");
+  fake.currentModel.value = highPlaceholder;
+  await fake.fire(
+    "model_select",
+    {
+      model: highPlaceholder,
+      previousModel: AUTO_PLACEHOLDER,
+      source: "set",
+    },
+    ctx,
+  );
+  releaseClassification();
+  await routing;
+
+  expect(fake.setModelCalls).toEqual([high]);
+  expect(fake.currentModel.value).toBe(high);
+  expect(fake.thinkingLevelCalls).toEqual(["high"]);
+});
+
+test("switching sessions invalidates an in-flight first-turn classification", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const firstCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-1",
+  });
+
+  await fake.fire("session_start", {}, firstCtx);
+  await fake.fire(
+    "input",
+    { text: "first session work", source: "interactive" },
+    firstCtx,
+  );
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "first session work" },
+    firstCtx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  const secondCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-2",
+  });
+  await fake.fire("session_start", {}, secondCtx);
+  releaseClassification();
+
+  await expect(routing).rejects.toThrow("Auto could not route this prompt");
+  expect(fake.setModelCalls).toEqual([]);
+});
+
+test("switching sessions while a routed model is applying restores the new session model", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseModelSelection!: (success: boolean) => void;
+  const modelSelectionBlocked = new Promise<boolean>((resolve) => {
+    releaseModelSelection = resolve;
+  });
+  const fake = createFakePi({
+    setModelResult: (selected) =>
+      selected === medium ? modelSelectionBlocked : true,
+  });
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => ({
+      level: "medium",
+      reply: "medium",
+      failed: false,
+    }),
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const firstCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-1",
+  });
+
+  await fake.fire("session_start", {}, firstCtx);
+  await fake.fire(
+    "input",
+    { text: "first session work", source: "interactive" },
+    firstCtx,
+  );
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "first session work" },
+    firstCtx,
+  );
+  while (!fake.setModelCalls.includes(medium)) await Bun.sleep(0);
+
+  const secondCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-2",
+  });
+  await fake.fire("session_start", {}, secondCtx);
+  releaseModelSelection(true);
+
+  await expect(routing).rejects.toThrow("Auto could not route this prompt");
+  expect(fake.setModelCalls).toEqual([medium, AUTO_PLACEHOLDER]);
+  expect(fake.currentModel.value).toBe(AUTO_PLACEHOLDER);
+});
+
+test("subsequent turns keep the isolated fast evaluator during input preflight", async () => {
+  const medium = model("prov", "medium-model");
+  const high = model("prov", "high-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+      high: { models: [{ provider: "prov", id: "high-model" }] },
+    },
+  });
+
+  let fullCalls = 0;
+  let fastCalls = 0;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      fullCalls += 1;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({
+    models: [medium, high],
+    classify: () => {
+      fastCalls += 1;
+      return "high";
+    },
+  });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire("input", { text: "continue the refactor" }, ctx);
+
+  expect(fastCalls).toBe(1);
+  expect(fullCalls).toBe(0);
+  expect(fake.setModelCalls).toEqual([high]);
+  await fake.fire(
+    "before_agent_start",
+    { prompt: "continue the refactor" },
+    ctx,
+  );
+  expect(fastCalls).toBe(1);
+  expect(fullCalls).toBe(0);
+});
+
 test("before_agent_start routes to the classified tier, and the picker shows Auto again once the turn settles", async () => {
   const medium = model("prov", "medium-model");
   const high = model("prov", "high-model");
@@ -949,6 +1430,7 @@ test("a routed turn's classification is logged and shows up in /usage, so a rout
   await fake.runCommand("usage", "", ctx);
   const notified = ctx.notifications.at(-1)?.message ?? "";
   expect(notified).toContain("Recent classifications");
+  expect(notified).toContain("fast said");
   expect(notified).toContain("high");
   expect(notified).toContain("prov/high-model");
 });
