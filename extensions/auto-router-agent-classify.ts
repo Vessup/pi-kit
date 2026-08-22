@@ -240,18 +240,19 @@ function messageText(message: unknown): string {
     .join("");
 }
 
-function aggregateUsage(
+export function aggregateClassifierUsage(
   messages: readonly unknown[],
 ): ClassificationUsage | undefined {
+  let requests = 0;
   let input = 0;
   let output = 0;
   let cost = 0;
-  let found = false;
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
+    if ((message as { role?: unknown }).role !== "assistant") continue;
     const usage = (message as { usage?: unknown }).usage;
     if (!usage || typeof usage !== "object") continue;
-    found = true;
+    requests += 1;
     const value = usage as {
       input?: unknown;
       output?: unknown;
@@ -261,7 +262,7 @@ function aggregateUsage(
     output += typeof value.output === "number" ? value.output : 0;
     cost += typeof value.cost?.total === "number" ? value.cost.total : 0;
   }
-  return found ? { input, output, cost } : undefined;
+  return requests > 0 ? { requests, input, output, cost } : undefined;
 }
 
 export function selectClassifierSkills(
@@ -469,16 +470,18 @@ export async function classifyFirstTurnWithAgent(
           ? `(Linear issue lookup failed for ${unresolvedIssueIds.join(", ") || "the requested issue"}: ${externalLookup.error ?? "no issue data returned"})`
           : "(Linear issue reference was not resolved)",
         failed: true,
-        usage: aggregateUsage(session.messages),
+        usage: aggregateClassifierUsage(session.messages),
       };
     }
     return {
       ...parsed,
       level: parsed.failed ? "high" : parsed.level,
-      usage: aggregateUsage(session.messages),
+      usage: aggregateClassifierUsage(session.messages),
     };
   } catch (error) {
-    const usage = session ? aggregateUsage(session.messages) : undefined;
+    const usage = session
+      ? aggregateClassifierUsage(session.messages)
+      : undefined;
     return {
       level: "high",
       reply: `(skill-aware classification failed: ${error instanceof Error ? error.message : String(error)})`,

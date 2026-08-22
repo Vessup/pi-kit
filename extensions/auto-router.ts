@@ -115,13 +115,32 @@ const LINEAR_REFERENCE_PATTERN =
 
 export function linearIssueIds(prompt: string): string[] {
   if (!LINEAR_REFERENCE_PATTERN.test(prompt)) return [];
+  const anchoredIds = [
+    /linear\.app\/\S*?\bissue\/([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\blinear\s+(?:issues?|tickets?)\s*:?\s*([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\blinear\s+([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\/skill:linear(?:-cli)?\b\s*([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+  ].flatMap((pattern) =>
+    Array.from(prompt.matchAll(pattern)).flatMap((match) =>
+      match[1] ? [match[1].toUpperCase()] : [],
+    ),
+  );
+  const teamPrefixes = new Set(
+    anchoredIds.flatMap((id) => {
+      const separator = id.indexOf("-");
+      return separator > 0 ? [id.slice(0, separator)] : [];
+    }),
+  );
+  if (teamPrefixes.size === 0) return [];
   return [
     ...new Set(
       Array.from(
-        prompt.matchAll(/\b[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b/g),
-      ).flatMap((match) =>
-        match[0] ? [match[0].toUpperCase()] : [],
-      ),
+        prompt.matchAll(/\b([A-Za-z][A-Za-z0-9]{1,9})-[0-9]+\b/g),
+      ).flatMap((match) => {
+        const issueId = match[0]?.toUpperCase();
+        const prefix = match[1]?.toUpperCase();
+        return issueId && prefix && teamPrefixes.has(prefix) ? [issueId] : [];
+      }),
     ),
   ];
 }
@@ -569,6 +588,7 @@ export default async function autoRouter(
     requiresIssueContext: boolean = false,
     allowedIssueIds: string[] = [],
   ): Promise<boolean> {
+    const sessionIdAtStart = currentSessionId;
     const selectionGenerationAtStart = modelSelectionGeneration;
     const settings = await readAutoRouterSettings();
 
@@ -643,6 +663,7 @@ export default async function autoRouter(
           );
         }
       }
+      if (currentSessionId !== sessionIdAtStart) return false;
       if (
         modelSelectionGeneration !== selectionGenerationAtStart &&
         !autoActive
@@ -664,6 +685,8 @@ export default async function autoRouter(
         tier = resolveEffortTier(settings, classifiedLevel);
       }
     }
+
+    if (currentSessionId !== sessionIdAtStart) return false;
 
     const picked = pickForTier(ctx, settings, tier);
     if (!picked) {

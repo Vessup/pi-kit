@@ -57,6 +57,8 @@ const SYSTEM_PROMPT = `You triage the complexity of a single upcoming coding-age
 Reply with only the single word.`;
 
 export type ClassificationUsage = {
+  /** Provider requests represented by this aggregate (one for fast classification). */
+  requests: number;
   input: number;
   output: number;
   cost: number;
@@ -173,6 +175,7 @@ export async function classifyTurnComplexity(
     const parsed = parseClassificationReply(rawReply);
     const usage = response.usage
       ? {
+          requests: 1,
           input: numeric(response.usage.input),
           output: numeric(response.usage.output),
           cost: numeric(response.usage.cost?.total),

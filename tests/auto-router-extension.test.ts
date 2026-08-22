@@ -49,8 +49,13 @@ test("Linear issue detection requires an explicit Linear signal", () => {
   expect(referencesLinearIssue("list my Linear issues")).toBe(true);
   expect(linearIssueIds("list my Linear issues")).toEqual([]);
   expect(
-    linearIssueIds("Linear issue: compare eng-123 with ENG-124 and ENG-123"),
+    linearIssueIds(
+      "Linear issues: eng-123 and ENG-124 without regressing HTTP-404 handling",
+    ),
   ).toEqual(["ENG-123", "ENG-124"]);
+  expect(
+    linearIssueIds("/skill:linear-cli OPS-7 while preserving UTF-8 input"),
+  ).toEqual(["OPS-7"]);
   for (const prompt of [
     "upgrade CLAUDE-SONNET-4-5",
     "handle HTTP-404",
@@ -281,6 +286,7 @@ function fakeCtx(options: {
   model?: Model<Api>;
   thinkingLevel?: string;
   entries?: unknown[];
+  sessionId?: string;
 }) {
   const notifications: Array<{ message: string; type?: string }> = [];
   const modelRef = options.currentModel ?? { value: options.model };
@@ -295,7 +301,7 @@ function fakeCtx(options: {
     thinkingLevel: options.thinkingLevel,
     modelRegistry: options.modelRegistry,
     sessionManager: {
-      getSessionId: () => "session-1",
+      getSessionId: () => options.sessionId ?? "session-1",
       getEntries: () =>
         options.entries ?? [
           { type: "message", message: { role: "assistant" } },
@@ -1037,6 +1043,62 @@ test("a pinned Auto selection wins while adaptive first-turn classification is r
   expect(fake.setModelCalls).toEqual([high]);
   expect(fake.currentModel.value).toBe(high);
   expect(fake.thinkingLevelCalls).toEqual(["high"]);
+});
+
+test("switching sessions invalidates an in-flight first-turn classification", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const firstCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-1",
+  });
+
+  await fake.fire("session_start", {}, firstCtx);
+  await fake.fire(
+    "input",
+    { text: "first session work", source: "interactive" },
+    firstCtx,
+  );
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "first session work" },
+    firstCtx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  const secondCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-2",
+  });
+  await fake.fire("session_start", {}, secondCtx);
+  releaseClassification();
+
+  await expect(routing).rejects.toThrow("Auto could not route this prompt");
+  expect(fake.setModelCalls).toEqual([]);
 });
 
 test("subsequent turns keep the isolated fast evaluator during input preflight", async () => {

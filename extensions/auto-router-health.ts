@@ -70,7 +70,13 @@ export function truncateForLog(
   return collapsed.length > limit ? `${collapsed.slice(0, limit)}…` : collapsed;
 }
 
-export type UsageDelta = { input: number; output: number; cost: number };
+export type UsageDelta = {
+  /** Defaults to one for ordinary model calls; agent classifiers can aggregate several. */
+  requests?: number;
+  input: number;
+  output: number;
+  cost: number;
+};
 
 export type QuotaReconciliationResult = {
   exhausted: boolean;
@@ -136,7 +142,7 @@ export function applyUsage(
     [key]: {
       ...previous,
       totals: {
-        requests: previous.totals.requests + 1,
+        requests: previous.totals.requests + (usage.requests ?? 1),
         input: previous.totals.input + usage.input,
         output: previous.totals.output + usage.output,
         cost: previous.totals.cost + usage.cost,

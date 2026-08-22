@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import {
+  aggregateClassifierUsage,
   boundClassifierModelOutput,
   parseAllowedClassifierCommand,
   parseReadOnlyClassifierCommand,
@@ -19,6 +20,25 @@ test("classifier agent completions have a bounded per-request output budget", ()
   expect(
     boundClassifierModelOutput({ ...original, maxTokens: 2_048 }).maxTokens,
   ).toBe(2_048);
+});
+
+test("classifier usage preserves the number of provider requests", () => {
+  expect(
+    aggregateClassifierUsage([
+      {
+        role: "assistant",
+        usage: { input: 10, output: 2, cost: { total: 0.01 } },
+      },
+      {
+        role: "toolResult",
+        usage: { input: 999, output: 999, cost: { total: 999 } },
+      },
+      {
+        role: "assistant",
+        usage: { input: 20, output: 3, cost: { total: 0.02 } },
+      },
+    ]),
+  ).toEqual({ requests: 2, input: 30, output: 5, cost: 0.03 });
 });
 
 test("the classifier command gate permits only read-only Linear issue lookup", () => {

@@ -84,12 +84,17 @@ test("applyUsage accumulates failed-request usage without resetting health", () 
   state = applyFailure(state, "m", 429, undefined, NOW);
   const cooldownUntil = state.m.cooldownUntil;
 
-  state = applyUsage(state, "m", { input: 10, output: 5, cost: 0.01 });
+  state = applyUsage(state, "m", {
+    requests: 3,
+    input: 10,
+    output: 5,
+    cost: 0.01,
+  });
 
   expect(state.m.consecutiveFailures).toBe(1);
   expect(state.m.cooldownUntil).toBe(cooldownUntil);
   expect(state.m.totals).toEqual({
-    requests: 1,
+    requests: 3,
     input: 10,
     output: 5,
     cost: 0.01,
