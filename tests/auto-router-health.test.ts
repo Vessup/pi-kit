@@ -6,6 +6,7 @@ import {
   applyFailure,
   applyQuotaResult,
   applySuccess,
+  applyUsage,
   AutoRouterHealthStore,
   type AutoRouterHealthState,
   isHealthy,
@@ -76,6 +77,23 @@ test("applySuccess resets failure state and accumulates usage totals", () => {
 
   state = applySuccess(state, "m", { input: 3, output: 2, cost: 0.001 });
   expect(state.m.totals).toEqual({ requests: 2, input: 13, output: 7, cost: 0.011 });
+});
+
+test("applyUsage accumulates failed-request usage without resetting health", () => {
+  let state: AutoRouterHealthState = {};
+  state = applyFailure(state, "m", 429, undefined, NOW);
+  const cooldownUntil = state.m.cooldownUntil;
+
+  state = applyUsage(state, "m", { input: 10, output: 5, cost: 0.01 });
+
+  expect(state.m.consecutiveFailures).toBe(1);
+  expect(state.m.cooldownUntil).toBe(cooldownUntil);
+  expect(state.m.totals).toEqual({
+    requests: 1,
+    input: 10,
+    output: 5,
+    cost: 0.01,
+  });
 });
 
 test("applyFailure on 429 honors retry-after when present", () => {

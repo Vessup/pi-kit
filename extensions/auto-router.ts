@@ -111,15 +111,15 @@ function resolveAvailableModels(
 type AutoState = { active: boolean; pinnedTier: AutoRouterEffortLevel | undefined };
 
 const LINEAR_REFERENCE_PATTERN =
-  /(?:linear\.app\/\S*|\blinear\s+issue\b|\/skill:linear(?:-cli)?\b)/i;
+  /(?:linear\.app\/\S*|\blinear\s+issues?\b|\blinear\s+(?:ticket\s+)?[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b|\/skill:linear(?:-cli)?\b)/i;
 
 export function linearIssueIds(prompt: string): string[] {
-  const issuePattern = LINEAR_REFERENCE_PATTERN.test(prompt)
-    ? /\b[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b/g
-    : /\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b/g;
+  if (!LINEAR_REFERENCE_PATTERN.test(prompt)) return [];
   return [
     ...new Set(
-      Array.from(prompt.matchAll(issuePattern)).flatMap((match) =>
+      Array.from(
+        prompt.matchAll(/\b[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b/g),
+      ).flatMap((match) =>
         match[0] ? [match[0].toUpperCase()] : [],
       ),
     ),
@@ -127,9 +127,7 @@ export function linearIssueIds(prompt: string): string[] {
 }
 
 export function referencesLinearIssue(prompt: string): boolean {
-  return (
-    LINEAR_REFERENCE_PATTERN.test(prompt) || linearIssueIds(prompt).length > 0
-  );
+  return LINEAR_REFERENCE_PATTERN.test(prompt);
 }
 
 export function isFirstMeaningfulSessionTurn(
@@ -254,6 +252,7 @@ export default async function autoRouter(
   let postTurnCompactionRoutePending = false;
   let postTurnCompactionPreviousRoute: string | undefined;
   let runtimeGeneration = 0;
+  let modelSelectionGeneration = 0;
   let pendingRuntimeFailure:
     | { model: ModelIdentity; errorMessage?: string; generation: number }
     | undefined;
@@ -570,6 +569,7 @@ export default async function autoRouter(
     requiresIssueContext: boolean = false,
     allowedIssueIds: string[] = [],
   ): Promise<boolean> {
+    const selectionGenerationAtStart = modelSelectionGeneration;
     const settings = await readAutoRouterSettings();
 
     let tier: AutoRouterEffortLevel;
@@ -626,7 +626,9 @@ export default async function autoRouter(
         classifiedLevel = result.level;
         classifierReply = result.reply;
         if (result.usage) {
-          healthStore.recordSuccess(modelKey(classifierModel), result.usage);
+          if (result.failed)
+            healthStore.recordUsage(modelKey(classifierModel), result.usage);
+          else healthStore.recordSuccess(modelKey(classifierModel), result.usage);
         }
         // A classifier fallback isn't a real judgment of this turn's complexity when it failed
         // to answer or could not resolve required issue context. Surface it visibly rather than
@@ -641,8 +643,26 @@ export default async function autoRouter(
           );
         }
       }
-      level = classifiedLevel;
-      tier = resolveEffortTier(settings, classifiedLevel);
+      if (
+        modelSelectionGeneration !== selectionGenerationAtStart &&
+        !autoActive
+      ) {
+        // The user explicitly left Auto while classification was running. Keep their selection
+        // and let this already-accepted prompt continue on it instead of applying a stale route.
+        return true;
+      }
+      if (
+        modelSelectionGeneration !== selectionGenerationAtStart &&
+        pinnedTier
+      ) {
+        // A pinned Auto selection made while adaptive classification was running wins too.
+        tier = pinnedTier;
+        level = "(pinned)";
+        classifierReply = `pinned to ${pinnedTier} after classification started`;
+      } else {
+        level = classifiedLevel;
+        tier = resolveEffortTier(settings, classifiedLevel);
+      }
     }
 
     const picked = pickForTier(ctx, settings, tier);
@@ -817,6 +837,7 @@ export default async function autoRouter(
       manualModelOverride = event.model;
       runtimeGeneration += 1;
     }
+    modelSelectionGeneration += 1;
     if (event.model.provider === AUTO_PROVIDER_ID) {
       autoActive = true;
       pinnedTier = tierFromModelId(event.model.id);
@@ -846,6 +867,7 @@ export default async function autoRouter(
     postTurnCompactionRoutePending = false;
     postTurnCompactionPreviousRoute = undefined;
     runtimeGeneration += 1;
+    modelSelectionGeneration += 1;
     pendingRuntimeFailure = undefined;
     runtimeFallbackTried.clear();
     lastAutoRoute = undefined;

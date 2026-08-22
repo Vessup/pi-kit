@@ -22,6 +22,7 @@ import type { AutoRouterEffortLevel } from "./auto-router-settings.js";
 import { subagentModelRuntime } from "./subagents/models.js";
 
 const AGENT_CLASSIFY_TIMEOUT_MS = 60_000;
+const AGENT_CLASSIFY_MAX_TOKENS = 4_096;
 const COMMAND_TIMEOUT_MS = 15_000;
 const COMMAND_MAX_BYTES = 1024 * 1024;
 
@@ -47,6 +48,13 @@ Your final assistant message must contain exactly one lowercase word and nothing
 
 function isSafeIssueId(value: string): boolean {
   return /^[A-Za-z][A-Za-z0-9]*-[0-9]+$/.test(value);
+}
+
+export function boundClassifierModelOutput(model: Model<Api>): Model<Api> {
+  return {
+    ...model,
+    maxTokens: Math.min(model.maxTokens, AGENT_CLASSIFY_MAX_TOKENS),
+  };
 }
 
 /** Parse the only shell-shaped command the classification agent may execute. */
@@ -354,6 +362,7 @@ export async function classifyFirstTurnWithAgent(
     | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribe: (() => void) | undefined;
+  let cancellation: Promise<void> | undefined;
   const externalLookup: ExternalLookupState = {
     attempted: false,
     succeededIds: new Set(),
@@ -373,11 +382,14 @@ export async function classifyFirstTurnWithAgent(
         .filter((id) => isSafeIssueId(id)),
     );
     const modelRuntime = subagentModelRuntime(ctx.modelRegistry);
+    const classifierModel = boundClassifierModelOutput(
+      modelRuntime.getModel(model.provider, model.id) ?? model,
+    );
     const created = await createAgentSession({
       cwd: ctx.cwd,
       agentDir,
       modelRuntime,
-      model: modelRuntime.getModel(model.provider, model.id) ?? model,
+      model: classifierModel,
       thinkingLevel: reasoningEffort,
       ...(allowed.size > 0
         ? {
@@ -399,7 +411,7 @@ export async function classifyFirstTurnWithAgent(
       toolCalls += 1;
       if (toolCalls <= 12) return;
       toolBudgetExceeded = true;
-      void session?.abort();
+      cancellation ??= session?.abort();
     });
     const run = session.prompt(
       `Research the real complexity of this upcoming request, then return only the routing level.\n\n${skillContext ? `<untrusted_skill_context>\n${skillContext}\n</untrusted_skill_context>\n\n` : ""}<user_request>\n${prompt}\n</user_request>`,
@@ -408,17 +420,34 @@ export async function classifyFirstTurnWithAgent(
         ...(images?.length ? { images } : {}),
       },
     );
+    let timedOut = false;
+    const timeoutError = new Error("skill-aware classification timed out");
     const timeout = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        void session?.abort();
-        reject(new Error("skill-aware classification timed out"));
+        timedOut = true;
+        cancellation ??= session?.abort();
+        void cancellation?.then(
+          () => reject(timeoutError),
+          (error) =>
+            reject(
+              new Error(
+                `skill-aware classification timed out and cancellation failed: ${error instanceof Error ? error.message : String(error)}`,
+              ),
+            ),
+        );
       }, AGENT_CLASSIFY_TIMEOUT_MS);
     });
     await Promise.race([run, timeout]);
     unsubscribe();
     unsubscribe = undefined;
-    if (toolBudgetExceeded)
+    if (timedOut) {
+      await cancellation;
+      throw timeoutError;
+    }
+    if (toolBudgetExceeded) {
+      await cancellation;
       throw new Error("skill-aware classification exceeded 12 tool calls");
+    }
     const assistants = session.messages.filter(
       (message) =>
         message &&
@@ -459,6 +488,13 @@ export async function classifyFirstTurnWithAgent(
   } finally {
     if (timer) clearTimeout(timer);
     unsubscribe?.();
-    session?.dispose();
+    if (cancellation) await cancellation.catch(() => undefined);
+    else if (session && !session.isIdle)
+      await session.abort().catch(() => undefined);
+    try {
+      session?.dispose();
+    } catch {
+      // Cleanup must not replace the conservative classification fallback.
+    }
   }
 }

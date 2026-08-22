@@ -1,10 +1,25 @@
 import { expect, test } from "bun:test";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import {
+  boundClassifierModelOutput,
   parseAllowedClassifierCommand,
   parseReadOnlyClassifierCommand,
   selectClassifierSkills,
 } from "../extensions/auto-router-agent-classify.ts";
+
+test("classifier agent completions have a bounded per-request output budget", () => {
+  const original = {
+    id: "classifier",
+    provider: "provider",
+    maxTokens: 100_000,
+  } as Model<Api>;
+  expect(boundClassifierModelOutput(original).maxTokens).toBe(4_096);
+  expect(original.maxTokens).toBe(100_000);
+  expect(
+    boundClassifierModelOutput({ ...original, maxTokens: 2_048 }).maxTokens,
+  ).toBe(2_048);
+});
 
 test("the classifier command gate permits only read-only Linear issue lookup", () => {
   expect(

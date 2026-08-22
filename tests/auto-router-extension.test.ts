@@ -38,21 +38,24 @@ async function autoRouter(
   });
 }
 
-test("Linear issue detection uses the raw request without mistaking versions for issues", () => {
-  expect(referencesLinearIssue("implement ENG-123")).toBe(true);
+test("Linear issue detection requires an explicit Linear signal", () => {
+  expect(referencesLinearIssue("implement ENG-123")).toBe(false);
+  expect(linearIssueIds("implement ENG-123")).toEqual([]);
   expect(
     referencesLinearIssue(
       "https://linear.app/vessup/issue/eng-123/implement-routing",
     ),
   ).toBe(true);
-  expect(referencesLinearIssue("list my Linear issues")).toBe(false);
+  expect(referencesLinearIssue("list my Linear issues")).toBe(true);
+  expect(linearIssueIds("list my Linear issues")).toEqual([]);
   expect(
     linearIssueIds("Linear issue: compare eng-123 with ENG-124 and ENG-123"),
   ).toEqual(["ENG-123", "ENG-124"]);
   for (const prompt of [
-    "upgrade claude-sonnet-4-5",
-    "switch to gpt-5",
-    "decode utf-8 input",
+    "upgrade CLAUDE-SONNET-4-5",
+    "handle HTTP-404",
+    "audit CVE-2024",
+    "decode UTF-8 input",
   ]) {
     expect(linearIssueIds(prompt)).toEqual([]);
     expect(referencesLinearIssue(prompt)).toBe(false);
@@ -919,6 +922,121 @@ test("a first-turn Linear request without an issue ID does not require issue loo
     { requiresIssueContext: false, allowedIssueIds: [] },
   ]);
   expect(fake.setModelCalls).toEqual([medium]);
+});
+
+test("an explicit model selection wins while first-turn classification is running", async () => {
+  const medium = model("prov", "medium-model");
+  const manual = model("prov", "manual-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium, manual] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire("input", { text: "do the work", source: "interactive" }, ctx);
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "do the work" },
+    ctx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  fake.currentModel.value = manual;
+  await fake.fire(
+    "model_select",
+    {
+      model: manual,
+      previousModel: AUTO_PLACEHOLDER,
+      source: "set",
+    },
+    ctx,
+  );
+  releaseClassification();
+  await routing;
+
+  expect(fake.currentModel.value).toBe(manual);
+  expect(fake.setModelCalls).toEqual([]);
+});
+
+test("a pinned Auto selection wins while adaptive first-turn classification is running", async () => {
+  const medium = model("prov", "medium-model");
+  const high = model("prov", "high-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+      high: { models: [{ provider: "prov", id: "high-model" }] },
+    },
+  });
+
+  let releaseClassification!: () => void;
+  const classificationBlocked = new Promise<void>((resolve) => {
+    releaseClassification = resolve;
+  });
+  let classificationStarted = false;
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => {
+      classificationStarted = true;
+      await classificationBlocked;
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium, high] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire("input", { text: "do the work", source: "interactive" }, ctx);
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "do the work" },
+    ctx,
+  );
+  while (!classificationStarted) await Bun.sleep(0);
+
+  const highPlaceholder = pinnedPlaceholder("high");
+  fake.currentModel.value = highPlaceholder;
+  await fake.fire(
+    "model_select",
+    {
+      model: highPlaceholder,
+      previousModel: AUTO_PLACEHOLDER,
+      source: "set",
+    },
+    ctx,
+  );
+  releaseClassification();
+  await routing;
+
+  expect(fake.setModelCalls).toEqual([high]);
+  expect(fake.currentModel.value).toBe(high);
+  expect(fake.thinkingLevelCalls).toEqual(["high"]);
 });
 
 test("subsequent turns keep the isolated fast evaluator during input preflight", async () => {

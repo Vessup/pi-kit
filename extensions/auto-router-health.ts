@@ -125,24 +125,41 @@ export function pickHealthy(
   return models.find((model) => isHealthy(state, modelKey(model), now));
 }
 
-export function applySuccess(
+export function applyUsage(
   state: AutoRouterHealthState,
   key: string,
   usage: UsageDelta,
 ): AutoRouterHealthState {
   const previous = state[key] ?? defaultEntry();
-  const entry: ModelHealthEntry = {
-    ...previous,
-    consecutiveFailures: 0,
-    cooldownUntil: undefined,
-    totals: {
-      requests: previous.totals.requests + 1,
-      input: previous.totals.input + usage.input,
-      output: previous.totals.output + usage.output,
-      cost: previous.totals.cost + usage.cost,
+  return {
+    ...state,
+    [key]: {
+      ...previous,
+      totals: {
+        requests: previous.totals.requests + 1,
+        input: previous.totals.input + usage.input,
+        output: previous.totals.output + usage.output,
+        cost: previous.totals.cost + usage.cost,
+      },
     },
   };
-  return { ...state, [key]: entry };
+}
+
+export function applySuccess(
+  state: AutoRouterHealthState,
+  key: string,
+  usage: UsageDelta,
+): AutoRouterHealthState {
+  const withUsage = applyUsage(state, key, usage);
+  const entry = withUsage[key] ?? defaultEntry();
+  return {
+    ...withUsage,
+    [key]: {
+      ...entry,
+      consecutiveFailures: 0,
+      cooldownUntil: undefined,
+    },
+  };
 }
 
 /** Apply a provider HTTP response outcome. `status` in `[200,300)` is treated as success with no usage delta (see `applySuccess` for usage accounting). */
@@ -357,6 +374,11 @@ export class AutoRouterHealthStore {
     now: number = Date.now(),
   ): ModelIdentity | undefined {
     return pickHealthy(this.state, models, now);
+  }
+
+  recordUsage(key: string, usage: UsageDelta): void {
+    this.state = applyUsage(this.state, key, usage);
+    this.scheduleSave();
   }
 
   recordSuccess(key: string, usage: UsageDelta): void {
