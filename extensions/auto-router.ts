@@ -110,21 +110,25 @@ function resolveAvailableModels(
 
 type AutoState = { active: boolean; pinnedTier: AutoRouterEffortLevel | undefined };
 
+const LINEAR_REFERENCE_PATTERN =
+  /(?:linear\.app\/\S*|\blinear\s+issue\b|\/skill:linear(?:-cli)?\b)/i;
+
 export function linearIssueIds(prompt: string): string[] {
+  const issuePattern = LINEAR_REFERENCE_PATTERN.test(prompt)
+    ? /\b[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b/g
+    : /\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b/g;
   return [
     ...new Set(
-      Array.from(
-        prompt.matchAll(/\b[A-Za-z][A-Za-z0-9]*-[0-9]+\b/g),
-      ).flatMap((match) => (match[0] ? [match[0].toUpperCase()] : [])),
+      Array.from(prompt.matchAll(issuePattern)).flatMap((match) =>
+        match[0] ? [match[0].toUpperCase()] : [],
+      ),
     ),
   ];
 }
 
 export function referencesLinearIssue(prompt: string): boolean {
   return (
-    /(?:linear\.app\/\S*|\blinear\s+issue\b|\/skill:linear(?:-cli)?\b)/i.test(
-      prompt,
-    ) || linearIssueIds(prompt).length > 0
+    LINEAR_REFERENCE_PATTERN.test(prompt) || linearIssueIds(prompt).length > 0
   );
 }
 
@@ -1059,13 +1063,14 @@ export default async function autoRouter(
       isFirstMeaningfulSessionTurn(routingSessionEntries(ctx))
         ? "agent"
         : "fast";
-    const requiresIssueContext =
-      classificationMode === "agent" &&
-      firstTurnRawPrompt !== undefined &&
-      referencesLinearIssue(firstTurnRawPrompt);
     const allowedIssueIds = firstTurnRawPrompt
       ? linearIssueIds(firstTurnRawPrompt)
       : [];
+    const requiresIssueContext =
+      classificationMode === "agent" &&
+      firstTurnRawPrompt !== undefined &&
+      allowedIssueIds.length > 0 &&
+      referencesLinearIssue(firstTurnRawPrompt);
     firstTurnAgentRoutingPending = false;
     firstTurnRawPrompt = undefined;
     if (

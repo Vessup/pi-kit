@@ -38,18 +38,25 @@ async function autoRouter(
   });
 }
 
-test("Linear issue detection uses the raw request rather than expanded skill examples", () => {
+test("Linear issue detection uses the raw request without mistaking versions for issues", () => {
   expect(referencesLinearIssue("implement ENG-123")).toBe(true);
   expect(
     referencesLinearIssue(
-      "https://linear.app/vessup/issue/ENG-123/implement-routing",
+      "https://linear.app/vessup/issue/eng-123/implement-routing",
     ),
   ).toBe(true);
   expect(referencesLinearIssue("list my Linear issues")).toBe(false);
-  expect(linearIssueIds("compare eng-123 with ENG-124 and ENG-123")).toEqual([
-    "ENG-123",
-    "ENG-124",
-  ]);
+  expect(
+    linearIssueIds("Linear issue: compare eng-123 with ENG-124 and ENG-123"),
+  ).toEqual(["ENG-123", "ENG-124"]);
+  for (const prompt of [
+    "upgrade claude-sonnet-4-5",
+    "switch to gpt-5",
+    "decode utf-8 input",
+  ]) {
+    expect(linearIssueIds(prompt)).toEqual([]);
+    expect(referencesLinearIssue(prompt)).toBe(false);
+  }
 });
 
 test("first-turn detection ignores router metadata but not conversation context", () => {
@@ -861,6 +868,57 @@ test("the first turn defers routing until expanded skills reach the full classif
   expect(requiredIssueContext).toEqual([true]);
   expect(allowedIssueIds).toEqual([["ENG-123"]]);
   expect(fake.setModelCalls).toEqual([high]);
+});
+
+test("a first-turn Linear request without an issue ID does not require issue lookup", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  const requests: Array<{
+    requiresIssueContext: boolean;
+    allowedIssueIds: string[];
+  }> = [];
+  const fake = createFakePi();
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async ({ requiresIssueContext, allowedIssueIds }) => {
+      requests.push({
+        requiresIssueContext: requiresIssueContext === true,
+        allowedIssueIds: allowedIssueIds ?? [],
+      });
+      return { level: "medium", reply: "medium", failed: false };
+    },
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const ctx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+  });
+
+  await fake.fire("session_start", {}, ctx);
+  await fake.fire(
+    "input",
+    {
+      text: "/skill:linear-cli draft a new issue",
+      source: "interactive",
+    },
+    ctx,
+  );
+  await fake.fire(
+    "before_agent_start",
+    { prompt: "Loaded Linear skill instructions. Draft a new issue." },
+    ctx,
+  );
+
+  expect(requests).toEqual([
+    { requiresIssueContext: false, allowedIssueIds: [] },
+  ]);
+  expect(fake.setModelCalls).toEqual([medium]);
 });
 
 test("subsequent turns keep the isolated fast evaluator during input preflight", async () => {

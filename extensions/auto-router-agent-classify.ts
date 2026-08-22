@@ -449,10 +449,12 @@ export async function classifyFirstTurnWithAgent(
       usage: aggregateUsage(session.messages),
     };
   } catch (error) {
+    const usage = session ? aggregateUsage(session.messages) : undefined;
     return {
       level: "high",
       reply: `(skill-aware classification failed: ${error instanceof Error ? error.message : String(error)})`,
       failed: true,
+      ...(usage ? { usage } : {}),
     };
   } finally {
     if (timer) clearTimeout(timer);
