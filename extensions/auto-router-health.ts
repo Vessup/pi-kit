@@ -54,6 +54,8 @@ export type ClassificationLogEntry = {
   tier: string;
   /** The thinking level actually applied - a model's own `effort` override, or `tier` when it has none. */
   effort: string;
+  /** Whether this decision used the first-turn agent, fast evaluator, a pin, or runtime fallback. */
+  mode?: "agent" | "fast" | "pinned" | "fallback";
   model: ModelIdentity;
 };
 
@@ -272,6 +274,13 @@ function parseClassifications(value: unknown): ClassificationLogEntry[] {
       // Back-compat: entries logged before the `effort` field existed default to the tier name,
       // matching what actually ran for them at the time.
       effort: typeof raw.effort === "string" ? raw.effort : raw.tier,
+      mode:
+        raw.mode === "agent" ||
+        raw.mode === "fast" ||
+        raw.mode === "pinned" ||
+        raw.mode === "fallback"
+          ? raw.mode
+          : undefined,
       model: { provider: raw.model.provider, id: raw.model.id },
     });
   }
@@ -384,6 +393,7 @@ export class AutoRouterHealthStore {
       level: entry.level,
       tier: entry.tier,
       effort: entry.effort,
+      mode: entry.mode,
       model: entry.model,
     };
     this.classifications = [...this.classifications, full].slice(

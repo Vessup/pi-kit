@@ -82,6 +82,19 @@ export type ClassificationResult = {
   failed: boolean;
 };
 
+export function parseClassificationReply(
+  replyText: string,
+): Pick<ClassificationResult, "level" | "reply" | "failed"> {
+  const reply = replyText.trim().toLowerCase();
+  const match = reply.match(new RegExp(`\\b(${VALID_LEVELS.join("|")})\\b`));
+  return {
+    level:
+      (match?.[1] as AutoRouterEffortLevel | undefined) ?? DEFAULT_LEVEL,
+    reply: reply || "(empty reply)",
+    failed: match === null,
+  };
+}
+
 function numeric(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
@@ -143,15 +156,13 @@ export async function classifyTurnComplexity(
           : {}),
       },
     );
-    const reply = response.content
+    const rawReply = response.content
       .filter(
         (block): block is { type: "text"; text: string } =>
           block.type === "text",
       )
       .map((block) => block.text)
-      .join("")
-      .trim()
-      .toLowerCase();
+      .join("");
     // Match whichever valid level word appears *first in the reply text*, not the first one
     // in VALID_LEVELS' own order - a naive `VALID_LEVELS.find(word-boundary test)` would let an
     // earlier-in-that-list word like "medium" win over a later one like "high" even when "high"
@@ -159,8 +170,7 @@ export async function classifyTurnComplexity(
     // silently downgrading the classification. `\b(...)\b` as one alternation also keeps the
     // existing "high" vs "xhigh" substring safety: `\b` can't match between two word characters,
     // so "high" never matches inside "xhigh" regardless of alternation order.
-    const match = reply.match(new RegExp(`\\b(${VALID_LEVELS.join("|")})\\b`));
-    const level = (match?.[1] as AutoRouterEffortLevel | undefined) ?? DEFAULT_LEVEL;
+    const parsed = parseClassificationReply(rawReply);
     const usage = response.usage
       ? {
           input: numeric(response.usage.input),
@@ -168,22 +178,20 @@ export async function classifyTurnComplexity(
           cost: numeric(response.usage.cost?.total),
         }
       : undefined;
-    // `String.match()` returns `null`, not `undefined`, when nothing matches.
-    const failed = match === null;
     // `stopReason: "length"` means the model hit CLASSIFY_MAX_TOKENS before finishing - distinct
     // from a model that finished cleanly but just didn't say a recognizable level word. Naming
     // the actual cause here means a diagnosis doesn't have to be guessed at: it's directly
     // actionable (raise CLASSIFY_MAX_TOKENS, or this model needs less reasoning effort) rather
     // than indistinguishable from any other reason the reply came back empty.
     const reasonSuffix =
-      failed && response.stopReason === "length"
+      parsed.failed && response.stopReason === "length"
         ? ` (hit CLASSIFY_MAX_TOKENS=${CLASSIFY_MAX_TOKENS} before answering)`
         : "";
     return {
-      level,
+      level: parsed.level,
       usage,
-      reply: `${reply || "(empty reply)"}${reasonSuffix}`,
-      failed,
+      reply: `${parsed.reply}${reasonSuffix}`,
+      failed: parsed.failed,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

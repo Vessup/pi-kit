@@ -181,7 +181,14 @@ test("AutoRouterHealthStore round-trips model health and classification log thro
   const model = { provider: "prov", id: "a" };
   store.recordSuccess(modelKey(model), { input: 10, output: 20, cost: 0.01 });
   store.recordClassification(
-    { reply: "high complexity", level: "high", tier: "high", effort: "high", model },
+    {
+      reply: "high complexity",
+      level: "high",
+      tier: "high",
+      effort: "high",
+      mode: "agent",
+      model,
+    },
     NOW,
   );
   await store.flush();
@@ -206,6 +213,7 @@ test("AutoRouterHealthStore round-trips model health and classification log thro
       level: "high",
       tier: "high",
       effort: "high",
+      mode: "agent",
       model,
     },
   ]);
