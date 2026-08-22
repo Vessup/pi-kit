@@ -111,7 +111,7 @@ function resolveAvailableModels(
 type AutoState = { active: boolean; pinnedTier: AutoRouterEffortLevel | undefined };
 
 const LINEAR_REFERENCE_PATTERN =
-  /(?:linear\.app\/\S*|\blinear\s+issues?\b|\blinear\s+(?:ticket\s+)?[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b|\/skill:linear(?:-cli)?\b)/i;
+  /(?:linear\.app\/\S*|\blinear\s+(?:issues?|tickets?)\b|\blinear\s+(?:ticket\s+)?[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b|\/skill:linear(?:-cli)?\b)/i;
 
 export function linearIssueIds(prompt: string): string[] {
   if (!LINEAR_REFERENCE_PATTERN.test(prompt)) return [];
@@ -263,6 +263,8 @@ export default async function autoRouter(
   let routingInFlight = false;
   let modelTransitionTarget: Model<Api> | undefined;
   let manualModelOverride: Model<Api> | undefined;
+  let activeSessionModel: Model<Api> | undefined;
+  let sessionGeneration = 0;
   let modelTransitionTail = Promise.resolve();
   let compactionLease = false;
   let preflightPromptRouted = false;
@@ -318,7 +320,24 @@ export default async function autoRouter(
   ): Promise<void> {
     const override = manualModelOverride;
     manualModelOverride = undefined;
-    if (override) await pi.setModel(override);
+    if (override && (await pi.setModel(override))) activeSessionModel = override;
+  }
+
+  async function restoreCurrentSessionModel(pi: ExtensionAPI): Promise<void> {
+    while (activeSessionModel) {
+      const restore = activeSessionModel;
+      const restoreSessionGeneration = sessionGeneration;
+      const restoreSelectionGeneration = modelSelectionGeneration;
+      modelTransitionTarget = restore;
+      await pi.setModel(restore);
+      if (
+        sessionGeneration === restoreSessionGeneration &&
+        modelSelectionGeneration === restoreSelectionGeneration
+      ) {
+        activeSessionModel = restore;
+        return;
+      }
+    }
   }
 
   /** Swap `ctx.model` back to the inert Auto placeholder (whichever one is selected - adaptive or a pinned tier) once a turn is fully done, so `/model` keeps showing it selected instead of whichever real model just handled the turn. */
@@ -331,12 +350,18 @@ export default async function autoRouter(
       currentAutoModelId(),
     );
     if (!placeholder) return;
+    const expectedSessionGeneration = sessionGeneration;
     await withModelTransition(async () => {
       routingInFlight = true;
       modelTransitionTarget = placeholder;
       publishModelRouting(pi, ctx, true);
       try {
-        await pi.setModel(placeholder);
+        const success = await pi.setModel(placeholder);
+        if (sessionGeneration !== expectedSessionGeneration) {
+          await restoreCurrentSessionModel(pi);
+          return;
+        }
+        if (success) activeSessionModel = placeholder;
       } finally {
         routingInFlight = false;
         modelTransitionTarget = undefined;
@@ -532,6 +557,7 @@ export default async function autoRouter(
     ctx: ExtensionContext,
     model: Model<Api>,
     effort: AutoRouterEffortLevel,
+    expectedSessionGeneration: number = sessionGeneration,
   ): Promise<boolean> {
     const applied = await withModelTransition(async () => {
       routingInFlight = true;
@@ -548,8 +574,13 @@ export default async function autoRouter(
           }
           return false;
         }
+        if (sessionGeneration !== expectedSessionGeneration) {
+          await restoreCurrentSessionModel(pi);
+          return false;
+        }
+        activeSessionModel = model;
         if (!manualModelOverride)
-          await pi.setThinkingLevel(resolveSupportedEffort(ctx, model, effort));
+          pi.setThinkingLevel(resolveSupportedEffort(ctx, model, effort));
         return true;
       } finally {
         routingInFlight = false;
@@ -588,7 +619,7 @@ export default async function autoRouter(
     requiresIssueContext: boolean = false,
     allowedIssueIds: string[] = [],
   ): Promise<boolean> {
-    const sessionIdAtStart = currentSessionId;
+    const sessionGenerationAtStart = sessionGeneration;
     const selectionGenerationAtStart = modelSelectionGeneration;
     const settings = await readAutoRouterSettings();
 
@@ -663,7 +694,7 @@ export default async function autoRouter(
           );
         }
       }
-      if (currentSessionId !== sessionIdAtStart) return false;
+      if (sessionGeneration !== sessionGenerationAtStart) return false;
       if (
         modelSelectionGeneration !== selectionGenerationAtStart &&
         !autoActive
@@ -686,7 +717,7 @@ export default async function autoRouter(
       }
     }
 
-    if (currentSessionId !== sessionIdAtStart) return false;
+    if (sessionGeneration !== sessionGenerationAtStart) return false;
 
     const picked = pickForTier(ctx, settings, tier);
     if (!picked) {
@@ -706,7 +737,16 @@ export default async function autoRouter(
       }
       return false;
     }
-    if (!(await applyRouting(pi, ctx, picked.model, picked.effort))) return false;
+    if (
+      !(await applyRouting(
+        pi,
+        ctx,
+        picked.model,
+        picked.effort,
+        sessionGenerationAtStart,
+      ))
+    )
+      return false;
     // Persisted so `/usage` can show what the classifier actually said - the classify call
     // itself is otherwise a throwaway completion whose result is discarded after parsing, which
     // made a prior misrouting report impossible to actually verify against real evidence.
@@ -860,6 +900,7 @@ export default async function autoRouter(
       manualModelOverride = event.model;
       runtimeGeneration += 1;
     }
+    activeSessionModel = event.model;
     modelSelectionGeneration += 1;
     if (event.model.provider === AUTO_PROVIDER_ID) {
       autoActive = true;
@@ -879,9 +920,10 @@ export default async function autoRouter(
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    sessionGeneration += 1;
     currentSessionId = ctx.sessionManager.getSessionId();
-    routingInFlight = false;
-    modelTransitionTarget = undefined;
+    activeSessionModel = ctx.model;
+    if (!routingInFlight) modelTransitionTarget = undefined;
     manualModelOverride = undefined;
     compactionLease = false;
     preflightPromptRouted = false;
@@ -1346,7 +1388,7 @@ function formatUsagePlainText(
     for (const entry of recent) {
       const effortSuffix =
         entry.effort !== entry.tier ? ` at ${entry.effort} effort` : "";
-      const modePrefix = entry.mode ? `${entry.mode} ` : "";
+      const modePrefix = `${entry.mode ?? "legacy"} `;
       lines.push(
         `  ${formatRelativeTime(entry.timestamp, now)}: ${modePrefix}said "${entry.reply}" → ${entry.level}, routed to ${entry.tier}${effortSuffix} (${entry.model.provider}/${entry.model.id})`,
       );

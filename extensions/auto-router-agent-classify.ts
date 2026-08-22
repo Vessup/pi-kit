@@ -57,6 +57,18 @@ export function boundClassifierModelOutput(model: Model<Api>): Model<Api> {
   };
 }
 
+export function prepareClassifierInput(
+  model: Model<Api>,
+  prompt: string,
+  images: ImageContent[] | undefined,
+): { prompt: string; images?: ImageContent[] } {
+  if (!images?.length) return { prompt };
+  if (model.input.includes("image")) return { prompt, images };
+  return {
+    prompt: `${prompt}\n\n(This turn also includes attached images.)`,
+  };
+}
+
 /** Parse the only shell-shaped command the classification agent may execute. */
 export function parseReadOnlyClassifierCommand(
   command: string,
@@ -412,13 +424,21 @@ export async function classifyFirstTurnWithAgent(
       toolCalls += 1;
       if (toolCalls <= 12) return;
       toolBudgetExceeded = true;
-      cancellation ??= session?.abort();
+      if (!cancellation) {
+        cancellation = session?.abort();
+        void cancellation?.catch(() => undefined);
+      }
     });
+    const classifierInput = prepareClassifierInput(
+      classifierModel,
+      prompt,
+      images,
+    );
     const run = session.prompt(
-      `Research the real complexity of this upcoming request, then return only the routing level.\n\n${skillContext ? `<untrusted_skill_context>\n${skillContext}\n</untrusted_skill_context>\n\n` : ""}<user_request>\n${prompt}\n</user_request>`,
+      `Research the real complexity of this upcoming request, then return only the routing level.\n\n${skillContext ? `<untrusted_skill_context>\n${skillContext}\n</untrusted_skill_context>\n\n` : ""}<user_request>\n${classifierInput.prompt}\n</user_request>`,
       {
         source: "extension",
-        ...(images?.length ? { images } : {}),
+        ...(classifierInput.images ? { images: classifierInput.images } : {}),
       },
     );
     let timedOut = false;

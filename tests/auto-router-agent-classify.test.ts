@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, ImageContent, Model } from "@earendil-works/pi-ai";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import {
   aggregateClassifierUsage,
   boundClassifierModelOutput,
   parseAllowedClassifierCommand,
   parseReadOnlyClassifierCommand,
+  prepareClassifierInput,
   selectClassifierSkills,
 } from "../extensions/auto-router-agent-classify.ts";
 
@@ -20,6 +21,22 @@ test("classifier agent completions have a bounded per-request output budget", ()
   expect(
     boundClassifierModelOutput({ ...original, maxTokens: 2_048 }).maxTokens,
   ).toBe(2_048);
+});
+
+test("text-only classifiers receive an image annotation instead of image blocks", () => {
+  const images: ImageContent[] = [
+    { type: "image", data: "image", mimeType: "image/png" },
+  ];
+  const textModel = { input: ["text"] } as Model<Api>;
+  const imageModel = { input: ["text", "image"] } as Model<Api>;
+
+  expect(prepareClassifierInput(textModel, "inspect this", images)).toEqual({
+    prompt: "inspect this\n\n(This turn also includes attached images.)",
+  });
+  expect(prepareClassifierInput(imageModel, "inspect this", images)).toEqual({
+    prompt: "inspect this",
+    images,
+  });
 });
 
 test("classifier usage preserves the number of provider requests", () => {

@@ -56,6 +56,9 @@ test("Linear issue detection requires an explicit Linear signal", () => {
   expect(
     linearIssueIds("/skill:linear-cli OPS-7 while preserving UTF-8 input"),
   ).toEqual(["OPS-7"]);
+  expect(
+    linearIssueIds("Implement Linear tickets: ENG-123 and ENG-124"),
+  ).toEqual(["ENG-123", "ENG-124"]);
   for (const prompt of [
     "upgrade CLAUDE-SONNET-4-5",
     "handle HTTP-404",
@@ -1099,6 +1102,65 @@ test("switching sessions invalidates an in-flight first-turn classification", as
 
   await expect(routing).rejects.toThrow("Auto could not route this prompt");
   expect(fake.setModelCalls).toEqual([]);
+});
+
+test("switching sessions while a routed model is applying restores the new session model", async () => {
+  const medium = model("prov", "medium-model");
+  await writeConfig({
+    efforts: {
+      medium: { models: [{ provider: "prov", id: "medium-model" }] },
+    },
+  });
+
+  let releaseModelSelection!: (success: boolean) => void;
+  const modelSelectionBlocked = new Promise<boolean>((resolve) => {
+    releaseModelSelection = resolve;
+  });
+  const fake = createFakePi({
+    setModelResult: (selected) =>
+      selected === medium ? modelSelectionBlocked : true,
+  });
+  await autoRouter(fake.pi, {
+    classifyFirstTurn: async () => ({
+      level: "medium",
+      reply: "medium",
+      failed: false,
+    }),
+  });
+  const registry = fakeModelRegistry({ models: [medium] });
+  fake.currentModel.value = AUTO_PLACEHOLDER;
+  const firstCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-1",
+  });
+
+  await fake.fire("session_start", {}, firstCtx);
+  await fake.fire(
+    "input",
+    { text: "first session work", source: "interactive" },
+    firstCtx,
+  );
+  const routing = fake.fire(
+    "before_agent_start",
+    { prompt: "first session work" },
+    firstCtx,
+  );
+  while (!fake.setModelCalls.includes(medium)) await Bun.sleep(0);
+
+  const secondCtx = fakeCtx({
+    modelRegistry: registry,
+    currentModel: fake.currentModel,
+    entries: [],
+    sessionId: "session-2",
+  });
+  await fake.fire("session_start", {}, secondCtx);
+  releaseModelSelection(true);
+
+  await expect(routing).rejects.toThrow("Auto could not route this prompt");
+  expect(fake.setModelCalls).toEqual([medium, AUTO_PLACEHOLDER]);
+  expect(fake.currentModel.value).toBe(AUTO_PLACEHOLDER);
 });
 
 test("subsequent turns keep the isolated fast evaluator during input preflight", async () => {
