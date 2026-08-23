@@ -12,15 +12,18 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  checkoutWebBranch,
   createWebWorktree,
   currentWorktreeRef,
   gitCommandTimeoutMs,
   hasOtherSessionInWorktree,
   inheritManagedBranchOwnership,
   inspectExistingWorktree,
+  isManagedWebWorktreeCheckout,
   managedWorktreeFromEntries,
   removeManagedWorktree,
   removeManagedWorktreeAsync,
+  rollbackWebBranchCheckout,
   rollbackWebWorktree,
   runWorktreeSetup,
   validateGitVersion,
@@ -57,6 +60,99 @@ test("checkout-producing Git commands use the long-running operation bound", () 
   );
 });
 
+test("non-worktree sessions can switch a clean checkout to an existing branch", async () => {
+  directory = await mkdtemp(join(tmpdir(), "pi-kit-web-checkout-branch-"));
+  const repository = join(directory, "repo");
+  await Bun.$`git init -q -b main ${repository}`;
+  await Bun.$`git -C ${repository} config user.name test`;
+  await Bun.$`git -C ${repository} config user.email test@example.com`;
+  await writeFile(join(repository, "README.md"), "test\n");
+  await Bun.$`git -C ${repository} add README.md`;
+  await Bun.$`git -C ${repository} commit -qm initial`;
+  await Bun.$`git -C ${repository} branch feature`;
+
+  const previous = currentWorktreeRef(repository);
+  const selected = checkoutWebBranch(repository, "feature");
+  expect(selected).toMatchObject({
+    branch: "feature",
+    branchCreated: false,
+    startPoint: "refs/heads/feature",
+  });
+  expect(currentWorktreeRef(repository)).toEqual({
+    kind: "branch",
+    value: "feature",
+  });
+
+  rollbackWebBranchCheckout(repository, previous, selected);
+  await writeFile(join(repository, "untracked.txt"), "local change\n");
+  expect(() => checkoutWebBranch(repository, "feature")).toThrow(
+    "uncommitted or untracked changes",
+  );
+  expect(currentWorktreeRef(repository)).toEqual({
+    kind: "branch",
+    value: "main",
+  });
+});
+
+test("non-worktree remote selections create a tracking branch but free-form missing branches fail", async () => {
+  directory = await mkdtemp(join(tmpdir(), "pi-kit-web-checkout-remote-"));
+  const repository = join(directory, "repo");
+  const remote = join(directory, "remote.git");
+  await Bun.$`git init -q --bare ${remote}`;
+  await Bun.$`git init -q -b main ${repository}`;
+  await Bun.$`git -C ${repository} config user.name test`;
+  await Bun.$`git -C ${repository} config user.email test@example.com`;
+  await writeFile(join(repository, "README.md"), "test\n");
+  await Bun.$`git -C ${repository} add README.md`;
+  await Bun.$`git -C ${repository} commit -qm initial`;
+  await Bun.$`git -C ${repository} remote add origin ${remote}`;
+  await Bun.$`git -C ${repository} push -q -u origin main`;
+  await Bun.$`git -C ${repository} branch owner/topic`;
+  await Bun.$`git -C ${repository} push -q origin owner/topic`;
+  await Bun.$`git -C ${repository} branch -D owner/topic`;
+
+  expect(() => checkoutWebBranch(repository, "missing")).toThrow(
+    "does not exist",
+  );
+  const previous = currentWorktreeRef(repository);
+  const selected = checkoutWebBranch(repository, "owner/topic", {
+    startPoint: "origin/owner/topic",
+  });
+  expect(selected).toMatchObject({
+    branch: "owner/topic",
+    branchCreated: true,
+    startPoint: "origin/owner/topic",
+    upstream: "origin/owner/topic",
+  });
+  expect(currentWorktreeRef(repository)).toEqual({
+    kind: "branch",
+    value: "owner/topic",
+  });
+  expect(
+    (
+      await Bun.$`git -C ${repository} rev-parse --abbrev-ref --symbolic-full-name '@{upstream}'`.text()
+    ).trim(),
+  ).toBe("origin/owner/topic");
+  rollbackWebBranchCheckout(repository, previous, selected);
+  expect(currentWorktreeRef(repository)).toEqual({
+    kind: "branch",
+    value: "main",
+  });
+  expect(
+    (await Bun.$`git -C ${repository} branch --list owner/topic`.text()).trim(),
+  ).toBe("");
+  expect(
+    Bun.spawnSync([
+      "git",
+      "-C",
+      repository,
+      "config",
+      "--get",
+      "branch.owner/topic.remote",
+    ]).exitCode,
+  ).toBe(1);
+});
+
 test("web worktrees are created under the primary repository .pi directory", async () => {
   directory = await mkdtemp(join(tmpdir(), "pi-kit-web-worktree-"));
   const repository = join(directory, "repo");
@@ -68,6 +164,8 @@ test("web worktrees are created under the primary repository .pi directory", asy
   await Bun.$`git -C ${repository} commit -qm initial`;
 
   const result = await createWebWorktree(repository, "feature-one");
+  expect(isManagedWebWorktreeCheckout(result.path)).toBe(true);
+  expect(isManagedWebWorktreeCheckout(repository)).toBe(false);
   expect(await realpath(result.path)).toBe(
     await realpath(join(repository, ".pi", "worktrees", "feature-one")),
   );

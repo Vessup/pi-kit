@@ -40,6 +40,10 @@ export function healthSupportsWorktreeRefs(health: unknown): boolean {
   return healthCapability(health, "worktreeRefs");
 }
 
+export function healthSupportsCheckoutBranches(health: unknown): boolean {
+  return healthCapability(health, "checkoutBranches");
+}
+
 async function supportsHealthCapability(key: string): Promise<boolean> {
   try {
     const response = await fetch("/api/health", { cache: "no-store" });
@@ -51,6 +55,10 @@ async function supportsHealthCapability(key: string): Promise<boolean> {
 
 async function supportsWorktreeRefs(): Promise<boolean> {
   return supportsHealthCapability("worktreeRefs");
+}
+
+async function supportsCheckoutBranches(): Promise<boolean> {
+  return supportsHealthCapability("checkoutBranches");
 }
 
 async function supportsCommandHello(): Promise<boolean> {
@@ -168,6 +176,14 @@ export async function listBranchSuggestions(
 export async function createSession(
   request: CreateSessionRequest,
 ): Promise<WebSession> {
+  if (
+    (request.checkoutBranch || request.checkoutStartPoint) &&
+    !(await supportsCheckoutBranches())
+  ) {
+    throw new Error(
+      "The running Pi Web daemon must be updated before starting a session on another checkout branch",
+    );
+  }
   if (
     (request.worktreeBranch || request.worktreeStartPoint) &&
     !(await supportsWorktreeRefs())

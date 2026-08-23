@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -319,6 +320,112 @@ for await (const line of lines) {
   expect(performance.now() - deleteStarted).toBeLessThan(2_000);
   await expect(readFile(sessionFile, "utf8")).rejects.toThrow();
 }, 10_000);
+
+test("a non-worktree session can select an existing checkout branch", async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "pi-kit-checkout-session-test-"));
+  const fakeBin = join(tempDir, "bin");
+  const repository = join(tempDir, "repository");
+  const runtimeCwdFile = join(tempDir, "runtime-cwd");
+  const runtimeStartedFile = join(tempDir, "runtime-started");
+  await mkdir(fakeBin, { recursive: true });
+  await Bun.$`git init -q -b main ${repository}`;
+  await Bun.$`git -C ${repository} config user.name test`;
+  await Bun.$`git -C ${repository} config user.email test@example.com`;
+  await writeFile(join(repository, "README.md"), "base\n");
+  await Bun.$`git -C ${repository} add README.md`;
+  await Bun.$`git -C ${repository} commit -qm initial`;
+  await Bun.$`git -C ${repository} branch feature`;
+  const fakePi = join(fakeBin, "pi");
+  await writeFile(
+    fakePi,
+    `#!/usr/bin/env bun
+import { createInterface } from "node:readline";
+const startedFile = ${JSON.stringify(runtimeStartedFile)};
+const fail = await Bun.file(startedFile).exists();
+if (!fail) await Bun.write(startedFile, "started");
+await Bun.write(${JSON.stringify(runtimeCwdFile)}, process.cwd());
+const lines = createInterface({ input: process.stdin });
+for await (const line of lines) {
+  const request = JSON.parse(line);
+  if (fail && request.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: request.id, type: "response", command: request.type, success: false, error: "selected checkout startup failed" }) + "\\n");
+    continue;
+  }
+  let data;
+  if (request.type === "get_state") data = { sessionId: "checkout-session", messageCount: 0, isStreaming: false };
+  else if (request.type === "get_entries") data = { entries: [], leafId: null };
+  else if (request.type === "get_messages") data = { messages: [] };
+  else if (request.type === "get_session_stats") data = {};
+  process.stdout.write(JSON.stringify({ id: request.id, type: "response", command: request.type, success: true, data }) + "\\n");
+}
+`,
+  );
+  await chmod(fakePi, 0o755);
+  const statePath = join(tempDir, "server.json");
+  child = Bun.spawn({
+    cmd: ["bun", "run", "web/server/index.ts"],
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+      PI_WEB_RPC_BIN: fakePi,
+      PI_WEB_PORT: "0",
+      PI_WEB_ROOT: process.cwd(),
+      PI_WEB_STATE_FILE: statePath,
+      PI_CODING_AGENT_DIR: join(tempDir, "pi-agent"),
+    },
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const { port } = await waitForState(statePath, child);
+  const origin = `http://127.0.0.1:${port}`;
+  const response = await fetch(`${origin}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: origin },
+    body: JSON.stringify({ cwd: repository, checkoutBranch: "feature" }),
+  });
+  expect(response.status).toBe(201);
+  const payload = (await response.json()) as {
+    session: { id: string; cwd: string; managedWorktree?: unknown };
+    worktree?: unknown;
+  };
+  expect(payload.session.cwd).toBe(repository);
+  expect(payload.session.managedWorktree).toBeUndefined();
+  expect(payload.worktree).toBeUndefined();
+  expect(await realpath((await readFile(runtimeCwdFile, "utf8")).trim())).toBe(
+    await realpath(repository),
+  );
+  expect(
+    (await Bun.$`git -C ${repository} branch --show-current`.text()).trim(),
+  ).toBe("feature");
+
+  const occupied = await fetch(`${origin}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: origin },
+    body: JSON.stringify({ cwd: repository, checkoutBranch: "main" }),
+  });
+  expect(occupied.status).toBe(400);
+  expect(await occupied.text()).toContain("is active");
+  expect(
+    (await Bun.$`git -C ${repository} branch --show-current`.text()).trim(),
+  ).toBe("feature");
+
+  const deleted = await fetch(
+    `${origin}/api/sessions/${encodeURIComponent(payload.session.id)}`,
+    { method: "DELETE", headers: { Origin: origin } },
+  );
+  expect(deleted.status).toBe(200);
+  const failed = await fetch(`${origin}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: origin },
+    body: JSON.stringify({ cwd: repository, checkoutBranch: "main" }),
+  });
+  expect(failed.status).toBe(500);
+  expect(await failed.text()).toContain("selected checkout startup failed");
+  expect(
+    (await Bun.$`git -C ${repository} branch --show-current`.text()).trim(),
+  ).toBe("feature");
+}, 15_000);
 
 test("managed RPC requests fail within the configured bound when Pi wedges", async () => {
   tempDir = await mkdtemp(join(tmpdir(), "pi-kit-rpc-timeout-test-"));

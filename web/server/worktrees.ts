@@ -687,6 +687,215 @@ export function currentWorktreeRef(cwd: string): WorktreeRef {
   return { kind: "detached", value: head.toLowerCase() };
 }
 
+export type CheckoutWebBranchOptions = { startPoint?: string };
+export type CheckedOutWebBranch = {
+  branch: string;
+  branchCreated: boolean;
+  startPoint: string;
+  initialCommit: string;
+  upstream?: string;
+};
+
+/**
+ * Switch an existing checkout before starting a non-worktree web session.
+ * The checkout must be clean so branch selection cannot silently carry local
+ * changes into another branch. Missing local branches require an explicit
+ * start point, which the browser supplies for remote-tracking suggestions.
+ */
+export function checkoutRoot(cwd: string): string {
+  return realpathSync(
+    resolve(cwd, gitOutput(cwd, ["rev-parse", "--show-toplevel"])),
+  );
+}
+
+/** Pi-owned worktrees must keep the branch recorded in their session metadata. */
+export function isManagedWebWorktreeCheckout(cwd: string): boolean {
+  const root = checkoutRoot(cwd);
+  return samePath(
+    dirname(root),
+    join(primaryRepositoryRoot(cwd), ".pi", "worktrees"),
+  );
+}
+
+export function checkoutWebBranch(
+  cwd: string,
+  requestedBranch: string,
+  options: CheckoutWebBranchOptions = {},
+): CheckedOutWebBranch {
+  ensureSupportedGit();
+  const branch = validateLocalBranchName(requestedBranch);
+  gitOutput(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const explicitStart =
+    options.startPoint === undefined
+      ? undefined
+      : resolveStartPoint(cwd, options.startPoint);
+  const branchExists = localBranchExists(cwd, branch);
+  if (branchExists && explicitStart) {
+    throw new Error(
+      `Local branch ${branch} already exists; omit the start point to reuse it without moving it`,
+    );
+  }
+
+  const current = currentWorktreeRef(cwd);
+  if (current.kind === "branch" && current.value === branch) {
+    return {
+      branch,
+      branchCreated: false,
+      startPoint: `refs/heads/${branch}`,
+      initialCommit: gitOutput(cwd, [
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+      ]).toLowerCase(),
+    };
+  }
+
+  const dirty = gitOutput(cwd, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+  ]);
+  if (dirty) {
+    throw new Error(
+      "Cannot switch checkout branches while it has uncommitted or untracked changes",
+    );
+  }
+
+  if (branchExists) {
+    const checkedOutAt = checkedOutBranchPath(cwd, branch);
+    if (checkedOutAt && !samePath(checkedOutAt, cwd)) {
+      throw new Error(
+        `Local branch ${branch} is already checked out at ${checkedOutAt}`,
+      );
+    }
+    gitOutput(cwd, ["switch", branch]);
+    return {
+      branch,
+      branchCreated: false,
+      startPoint: `refs/heads/${branch}`,
+      initialCommit: gitOutput(cwd, [
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+      ]).toLowerCase(),
+    };
+  }
+
+  if (!explicitStart) {
+    throw new Error(
+      `Local branch ${branch} does not exist; choose a listed branch or remote-tracking branch`,
+    );
+  }
+
+  let branchCreated = false;
+  try {
+    gitOutput(cwd, ["branch", branch, explicitStart.commit]);
+    branchCreated = true;
+    if (explicitStart.upstream) {
+      gitOutput(cwd, [
+        "branch",
+        `--set-upstream-to=${explicitStart.upstream}`,
+        branch,
+      ]);
+    }
+    gitOutput(cwd, ["switch", branch]);
+  } catch (error) {
+    const cleanupErrors: string[] = [];
+    if (branchCreated) {
+      try {
+        const actual = currentWorktreeRef(cwd);
+        if (actual.kind !== "branch" || actual.value !== branch) {
+          gitOutput(cwd, [
+            "update-ref",
+            "-d",
+            `refs/heads/${branch}`,
+            explicitStart.commit,
+          ]);
+        }
+      } catch (cleanupError) {
+        cleanupErrors.push(
+          `could not remove created branch ${branch}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+        );
+      }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      cleanupErrors.length > 0
+        ? `${message}; ${cleanupErrors.join("; ")}`
+        : message,
+    );
+  }
+  return {
+    branch,
+    branchCreated: true,
+    startPoint: explicitStart.value,
+    initialCommit: explicitStart.commit,
+    upstream: explicitStart.upstream,
+  };
+}
+
+/** Restore the prior ref after a selected-checkout session fails to start. */
+export function rollbackWebBranchCheckout(
+  cwd: string,
+  previous: WorktreeRef,
+  selected: CheckedOutWebBranch,
+): void {
+  const current = currentWorktreeRef(cwd);
+  if (current.kind !== "branch" || current.value !== selected.branch) {
+    throw new Error(
+      `Refusing to restore checkout because it is now on ${current.kind} ${current.value}`,
+    );
+  }
+  const dirty = gitOutput(cwd, [
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+  ]);
+  if (dirty)
+    throw new Error("Refusing to restore checkout because it now has local changes");
+  const selectedHead = gitOutput(cwd, [
+    "rev-parse",
+    "--verify",
+    "HEAD^{commit}",
+  ]).toLowerCase();
+  if (selected.branchCreated && selectedHead !== selected.initialCommit) {
+    throw new Error(
+      `Refusing to restore checkout because branch ${selected.branch} advanced`,
+    );
+  }
+  if (previous.kind === "branch") gitOutput(cwd, ["switch", previous.value]);
+  else gitOutput(cwd, ["switch", "--detach", previous.value]);
+  if (selected.branchCreated) {
+    gitOutput(cwd, [
+      "update-ref",
+      "-d",
+      `refs/heads/${selected.branch}`,
+      selected.initialCommit,
+    ]);
+    if (selected.upstream) {
+      const config = spawnGit([
+        "-C",
+        cwd,
+        "config",
+        "--remove-section",
+        `branch.${selected.branch}`,
+      ]);
+      // Git exits 5 when the section is already absent, which is also a fully
+      // restored state. Surface every other failure so callers can report the
+      // incomplete rollback.
+      if (config.status !== 0 && config.status !== 5) {
+        throw new Error(
+          config.stderr?.trim() ||
+            config.error?.message ||
+            `Could not remove branch config for ${selected.branch}`,
+        );
+      }
+    }
+  }
+}
+
 const MAX_SESSION_HEADER_BYTES = 64 * 1024;
 
 function readSessionHeader(file: string): unknown {

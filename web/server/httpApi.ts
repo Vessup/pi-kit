@@ -27,10 +27,18 @@ import type { SessionDeletion } from "./sessionDeletion.js";
 import type { SessionRegistry } from "./sessionRegistry.js";
 import { listDirectorySuggestions } from "./suggestions.js";
 import {
+  type CheckedOutWebBranch,
+  checkoutRoot,
+  checkoutWebBranch,
   createWebWorktree,
+  currentWorktreeRef,
   inheritManagedBranchOwnership,
+  isManagedWebWorktreeCheckout,
   listRepositoryBranches,
   type RepositoryBranches,
+  rollbackWebBranchCheckout,
+  validateLocalBranchName,
+  type WorktreeRef,
   WORKTREE_SESSION_ENTRY,
 } from "./worktrees.js";
 
@@ -114,6 +122,7 @@ export function createHttpApi(options: {
           commandHello: true,
           queueSteer: true,
           worktreeRefs: true,
+          checkoutBranches: true,
           branchSuggestions: true,
         },
         assets: webAssetsServable(),
@@ -254,6 +263,14 @@ export function createHttpApi(options: {
         | undefined;
       if (!body) return badRequest("Missing session request");
       const requestedCwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
+      const checkoutBranch =
+        typeof body.checkoutBranch === "string"
+          ? body.checkoutBranch.trim()
+          : "";
+      const checkoutStartPoint =
+        typeof body.checkoutStartPoint === "string"
+          ? body.checkoutStartPoint.trim()
+          : "";
       const worktreeName =
         typeof body.worktreeName === "string" ? body.worktreeName.trim() : "";
       const worktreeBranch =
@@ -265,6 +282,12 @@ export function createHttpApi(options: {
           ? body.worktreeStartPoint.trim()
           : "";
       if (!requestedCwd) return badRequest("Specify a repository or directory");
+      if (!checkoutBranch && checkoutStartPoint)
+        return badRequest("checkoutStartPoint requires checkoutBranch");
+      if (worktreeName && (checkoutBranch || checkoutStartPoint))
+        return badRequest(
+          "A session cannot select both a checkout branch and a managed worktree",
+        );
       if (!worktreeName && (worktreeBranch || worktreeStartPoint))
         return badRequest(
           "worktreeBranch and worktreeStartPoint require worktreeName",
@@ -283,6 +306,68 @@ export function createHttpApi(options: {
           return badRequest(`cwd is not a directory: ${cwd}`);
       } catch {
         return badRequest(`cwd does not exist: ${cwd}`);
+      }
+
+      let previousCheckoutRef: WorktreeRef | undefined;
+      let selectedCheckout: CheckedOutWebBranch | undefined;
+      if (checkoutBranch) {
+        if (!resolveSessionProject(cwd).id.startsWith("git:"))
+          return badRequest("Checkout branch requires a Git repository");
+        try {
+          const branch = validateLocalBranchName(checkoutBranch);
+          const current = currentWorktreeRef(cwd);
+          const changesBranch =
+            current.kind !== "branch" || current.value !== branch;
+          if (changesBranch) {
+            if (isManagedWebWorktreeCheckout(cwd)) {
+              return badRequest(
+                "Cannot switch a Pi-managed worktree; enable the worktree option or choose its current branch",
+              );
+            }
+            const root = checkoutRoot(cwd);
+            const occupyingSession = [...runtime.sessions.values()].find(
+              (candidate) => {
+                if (!candidate.active || candidate.status === "offline")
+                  return false;
+                try {
+                  return checkoutRoot(candidate.cwd) === root;
+                } catch {
+                  return false;
+                }
+              },
+            );
+            if (occupyingSession) {
+              return badRequest(
+                `Cannot switch checkout branch while session ${occupyingSession.name || occupyingSession.id} is active; enable the worktree option instead`,
+              );
+            }
+            const startingSession = [
+              ...runtime.managedSessionStarts.keys(),
+            ].find((file) => {
+              const scan = parseSessionMetadataFile(file);
+              if (!scan) return false;
+              try {
+                return checkoutRoot(scan.session.cwd) === root;
+              } catch {
+                return false;
+              }
+            });
+            if (startingSession) {
+              return badRequest(
+                "Cannot switch checkout branch while another session is starting in it; try again after it settles or enable the worktree option",
+              );
+            }
+            previousCheckoutRef = current;
+          }
+          const selected = checkoutWebBranch(cwd, branch, {
+            startPoint: checkoutStartPoint || undefined,
+          });
+          if (changesBranch) selectedCheckout = selected;
+        } catch (error) {
+          return badRequest(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
 
       let worktree: Awaited<ReturnType<typeof createWebWorktree>> | undefined;
@@ -357,6 +442,22 @@ export function createHttpApi(options: {
           );
         }
         cleanupInitialSessionFile(initialSessionFile);
+        if (selectedCheckout && previousCheckoutRef) {
+          try {
+            rollbackWebBranchCheckout(
+              cwd,
+              previousCheckoutRef,
+              selectedCheckout,
+            );
+          } catch (rollbackError) {
+            return jsonResponse(
+              {
+                error: `${startupMessage}; could not fully restore checkout after selecting ${selectedCheckout.branch}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+              },
+              { status: 500 },
+            );
+          }
+        }
         return jsonResponse(
           { error: startupMessage },
           { status: 500 },
