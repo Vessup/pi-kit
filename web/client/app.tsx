@@ -1064,11 +1064,14 @@ export function App() {
         selectedSession?.status,
       );
       const queuedFollowUp = !showOptimisticPrompt;
-      const worktreeCommand = /^\/worktree(?:\s|$)/.test(message.trim());
+      const normalizedMessage = message.trim();
+      const clearCommand = isWebClearCommand(normalizedMessage);
+      const reloadCommand = isWebReloadCommand(normalizedMessage);
+      const worktreeCommand = /^\/worktree(?:\s|$)/.test(normalizedMessage);
       const compactCommand = parseWebCompactCommand(message);
       const controlCommand =
-        isWebClearCommand(message) ||
-        isWebReloadCommand(message) ||
+        clearCommand ||
+        reloadCommand ||
         compactCommand !== undefined ||
         worktreeCommand;
       const optimisticallyWorking =
@@ -1205,7 +1208,7 @@ export function App() {
         // exclusively in the queue until web_queue_delivery starts.
         return;
       }
-      if (isWebClearCommand(message) || isWebReloadCommand(message)) {
+      if (clearCommand || reloadCommand) {
         const next = entriesRef.current.filter(
           (entry) => entry.id !== optimisticId,
         );

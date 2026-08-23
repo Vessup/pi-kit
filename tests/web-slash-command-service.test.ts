@@ -106,7 +106,10 @@ test("slash command projection reuses fallbacks and hides private transports", (
     (path) => path,
     () => ({}) as ManagedRpcSession,
   );
-  const sourceInfo = { path: "web-sessions.ts", scope: "temporary" as const };
+  const sourceInfo = {
+    path: "/repo/extensions/clear-context.ts",
+    scope: "temporary" as const,
+  };
   expect(
     service
       .toWeb(

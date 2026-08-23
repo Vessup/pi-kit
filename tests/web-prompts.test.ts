@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isWebClearCommand,
+  isWebClearContextCommand,
   isWebClearInvocation,
 } from "../web/clear-command.ts";
 import {
@@ -81,6 +82,27 @@ test("prompt arguments preserve empty and escaped quoted values", async () => {
 });
 
 test("web clear routing only accepts the exact command", () => {
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "extension",
+      sourceInfo: { path: "/repo/extensions/clear-context.ts" },
+    }),
+  ).toBe(true);
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "extension",
+      sourceInfo: { path: "/repo/extensions/other.ts" },
+    }),
+  ).toBe(false);
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "prompt",
+      sourceInfo: { path: "/repo/prompts/clear.md" },
+    }),
+  ).toBe(false);
   expect(isWebClearCommand("/clear")).toBe(true);
   expect(isWebClearCommand("/clear   ")).toBe(true);
   expect(isWebClearCommand("/clear now")).toBe(false);

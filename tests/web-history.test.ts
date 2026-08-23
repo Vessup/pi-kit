@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   boundedWebHistory,
   messagesToWebHistory,
+  WEB_HISTORY_MAX_BYTES,
   WEB_HISTORY_MAX_ENTRIES,
 } from "../web/history.ts";
 import {
@@ -42,7 +43,7 @@ test("web history drops entries before the latest compaction boundary", () => {
 });
 
 test("web history keeps the transcript across a clear-boundary compaction", () => {
-  const history = boundedWebHistory([
+  const input = [
     message("old", "old transcript"),
     {
       type: "compaction",
@@ -51,7 +52,9 @@ test("web history keeps the transcript across a clear-boundary compaction", () =
       details: { clearContextBoundary: true },
     },
     message("new", "new transcript"),
-  ]);
+  ];
+  const history = boundedWebHistory(input);
+  expect(boundedWebHistory(history)).toEqual(history);
 
   expect(history.map((item) => (item as { id?: string }).id)).toEqual([
     "old",
@@ -90,6 +93,32 @@ test("web history reserves the newest summary after a clear boundary", () => {
   ]);
   expect(JSON.stringify(history)).toContain("latest summary");
   expect(JSON.stringify(history)).not.toContain("obsolete clear summary");
+});
+
+test("web history remains idempotent after bounding a clear transcript", () => {
+  const input = [
+    message("old", "old transcript"),
+    {
+      type: "compaction",
+      id: "clear-compaction",
+      summary: "clear summary",
+      details: { clearContextBoundary: true },
+    },
+    message("middle", "middle transcript"),
+    {
+      type: "compaction",
+      id: "latest-compaction",
+      summary: "latest summary",
+    },
+    message("new", "new transcript"),
+  ];
+  const history = boundedWebHistory(input, { maxEntries: 3 });
+  expect(history.map((item) => (item as { id?: string }).id)).toEqual([
+    "middle",
+    "web-compaction-latest-compaction",
+    "new",
+  ]);
+  expect(boundedWebHistory(history, { maxEntries: 3 })).toEqual(history);
 });
 
 test("web history keeps transcript messages across a clear-context marker", () => {
@@ -192,6 +221,132 @@ test("managed initial raw history cache stays bounded", async () => {
   expect(cache[0]).toMatchObject({ id: "entry-100" });
 });
 
+test("managed history does not rehydrate an intentionally truncated ancestry", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  const entries = Array.from(
+    { length: WEB_HISTORY_MAX_ENTRIES + 1 },
+    (_, index) => ({
+      id: `entry-${index}`,
+      type: "message",
+      parentId: index > 0 ? `entry-${index - 1}` : null,
+      message: { role: "assistant", content: `message ${index}` },
+    }),
+  );
+  const calls: Array<string | undefined> = [];
+  session.getEntries = async (since?: string) => {
+    calls.push(since);
+    return since
+      ? { entries: [], leafId: entries.at(-1)?.id ?? null }
+      : { entries, leafId: entries.at(-1)?.id ?? null };
+  };
+
+  await session.getWebHistory();
+  await session.getWebHistory();
+
+  expect(calls).toEqual([undefined, "entry-600"]);
+});
+
+test("managed history rehydrates when a new branch crosses an omitted ancestor", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  const entries = Array.from(
+    { length: WEB_HISTORY_MAX_ENTRIES + 1 },
+    (_, index) => ({
+      id: `entry-${index}`,
+      type: "message",
+      parentId: index > 0 ? `entry-${index - 1}` : null,
+      message: { role: "assistant", content: `message ${index}` },
+    }),
+  );
+  const calls: Array<string | undefined> = [];
+  session.getEntries = async (since?: string) => {
+    calls.push(since);
+    if (calls.length === 1) return { entries, leafId: "entry-600" };
+    if (since === "entry-600")
+      return {
+        entries: [
+          {
+            id: "branch",
+            type: "message",
+            parentId: "entry-50",
+            message: { role: "assistant", content: "branch" },
+          },
+        ],
+        leafId: "branch",
+      };
+    return {
+      entries: [
+        ...entries,
+        {
+          id: "branch",
+          type: "message",
+          parentId: "entry-50",
+          message: { role: "assistant", content: "branch" },
+        },
+      ],
+      leafId: "branch",
+    };
+  };
+
+  await session.getWebHistory();
+  await session.getWebHistory();
+
+  expect(calls).toEqual([undefined, "entry-600", undefined]);
+});
+
+test("managed raw history cache drops an oversized entry at the byte bound", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  const entries = [
+    {
+      id: "small",
+      type: "message",
+      parentId: null,
+      message: { role: "assistant", content: "small" },
+    },
+    {
+      id: "oversized",
+      type: "message",
+      parentId: "small",
+      message: {
+        role: "assistant",
+        content: "x".repeat(WEB_HISTORY_MAX_BYTES),
+      },
+    },
+    {
+      id: "latest",
+      type: "message",
+      parentId: "oversized",
+      message: { role: "assistant", content: "latest" },
+    },
+  ];
+  session.getEntries = async () => ({ entries, leafId: "latest" });
+
+  await session.getWebHistory();
+
+  const cache = (session as unknown as { webHistoryEntries: unknown[] })
+    .webHistoryEntries;
+  expect(cache.map((entry) => (entry as { id?: string }).id)).toEqual([
+    "latest",
+  ]);
+  expect(cache.map((entry) => (entry as { id?: string }).id)).not.toContain(
+    "oversized",
+  );
+  expect(
+    new TextEncoder().encode(JSON.stringify(cache)).byteLength,
+  ).toBeLessThanOrEqual(WEB_HISTORY_MAX_BYTES);
+});
+
 test("managed clear waits for a newly appended context boundary", async () => {
   const session = new ManagedRpcSession({
     cwd: "/repo",
@@ -199,10 +354,18 @@ test("managed clear waits for a newly appended context boundary", async () => {
     onExit: () => undefined,
   });
   let entriesCall = 0;
+  const sinceCalls: Array<string | undefined> = [];
   session.getCommands = async () => ({
-    commands: [{ name: "clear" }],
+    commands: [
+      {
+        name: "clear",
+        source: "extension",
+        sourceInfo: { path: "/repo/extensions/clear-context.ts" },
+      },
+    ],
   });
-  session.getEntries = async () => {
+  session.getEntries = async (since?: string) => {
+    sinceCalls.push(since);
     entriesCall += 1;
     return {
       entries:
@@ -223,6 +386,7 @@ test("managed clear waits for a newly appended context boundary", async () => {
 
   await expect(session.clear()).resolves.toEqual({ cleared: true });
   expect(entriesCall).toBe(2);
+  expect(sinceCalls).toEqual([undefined, "before"]);
 });
 
 test("managed clear treats post-dispatch history failures as uncertain", async () => {
@@ -233,7 +397,13 @@ test("managed clear treats post-dispatch history failures as uncertain", async (
   });
   let entriesCall = 0;
   session.getCommands = async () => ({
-    commands: [{ name: "clear" }],
+    commands: [
+      {
+        name: "clear",
+        source: "extension",
+        sourceInfo: { path: "/repo/extensions/clear-context.ts" },
+      },
+    ],
   });
   session.getEntries = async () => {
     entriesCall += 1;
@@ -261,6 +431,30 @@ test("managed history falls back only for an unsupported entries command", async
     messages: [{ role: "user", content: "fallback" }],
   });
   expect(JSON.stringify(await session.getWebHistory())).toContain("fallback");
+});
+
+test("managed history propagates other entries failures without falling back", async () => {
+  for (const failure of [
+    new CommandRejectedError("Unknown command: get_entries_v2"),
+    new Error("entries transport failed"),
+  ]) {
+    const session = new ManagedRpcSession({
+      cwd: "/repo",
+      onEvent: () => undefined,
+      onExit: () => undefined,
+    });
+    session.getEntries = async () => {
+      throw failure;
+    };
+    let messagesCalled = false;
+    session.getMessages = async () => {
+      messagesCalled = true;
+      return { messages: [{ role: "user", content: "fallback" }] };
+    };
+
+    await expect(session.getWebHistory()).rejects.toThrow(failure.message);
+    expect(messagesCalled).toBe(false);
+  }
 });
 
 test("web history reserves space for the compaction summary", () => {

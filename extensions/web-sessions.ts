@@ -10,6 +10,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { agentEndTerminalNotice } from "../web/assistant-message.js";
+import { isWebClearContextCommand } from "../web/clear-command.js";
 import {
   WEB_COMPACT_COMMAND,
   WEB_COMPACT_EXTENSION_COMMAND,
@@ -141,12 +142,12 @@ export function isScopedModelAllowed(
 function bridgeCommandList(pi: ExtensionAPI) {
   const commands = pi
     .getCommands()
-    .filter(
-      (command) =>
-        command.source === "prompt" ||
-        command.source === "skill" ||
-        command.name === "worktree" ||
-        command.name === "clear",
+    .filter((command) =>
+      command.name === "clear"
+        ? isWebClearContextCommand(command)
+        : command.source === "prompt" ||
+          command.source === "skill" ||
+          command.name === "worktree",
     )
     .map((command) => ({
       name: command.name,
@@ -1092,7 +1093,7 @@ async function executeAgentCommand(
         pi.sendUserMessage(`/web-reload ${requestId}`);
         return;
       case "clear":
-        if (!pi.getCommands().some((command) => command.name === "clear"))
+        if (!pi.getCommands().some(isWebClearContextCommand))
           throw new Error("Pi clear context support is unavailable");
         if (!state.ctx.isIdle())
           throw new Error("Wait for Pi to become idle before clearing context");
@@ -1325,11 +1326,12 @@ async function connect(pi: ExtensionAPI, state: BridgeState): Promise<void> {
         type: "agent.hello",
         session: state.session,
         historyMode: "replace",
-        // Send only active, compaction-aware history and bound its encoded size.
-        // The append-only JSONL can be hundreds of MB after old context is gone.
-        entries: boundedWebHistory(
-          state.ctx.sessionManager.buildContextEntries(),
-        ),
+        // Send the raw active branch and bound its encoded size. The append-only
+        // JSONL can be hundreds of MB after old context is gone. Keep raw entries
+        // here: buildContextEntries() is already
+        // compaction-projected and would discard the pre-clear transcript before
+        // boundedWebHistory can recognize a clear-boundary compaction.
+        entries: boundedWebHistory(state.ctx.sessionManager.getBranch()),
         // Forward the session's --models scope so the daemon's model picker
         // shows the same list the TUI would.
         scopedModels: state.ctx.scopedModels.map((item) => ({
@@ -1980,7 +1982,9 @@ export default function webSessions(pi: ExtensionAPI): void {
       send(bridge, {
         type: "agent.history",
         sessionId: bridge.session.id,
-        entries: boundedWebHistory(ctx.sessionManager.buildContextEntries()),
+        // Send raw active-branch entries so clear-boundary compactions retain
+        // the transcript before the boundary in the web projection.
+        entries: boundedWebHistory(ctx.sessionManager.getBranch()),
       } satisfies AgentHistoryMessage);
       endBridgeCompaction(bridge, {
         aborted: false,

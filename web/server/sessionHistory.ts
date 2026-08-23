@@ -1,8 +1,4 @@
 import {
-  buildContextEntries,
-  type SessionEntry,
-} from "@earendil-works/pi-coding-agent";
-import {
   boundedWebHistory,
   WEB_HISTORY_MAX_BYTES,
   WEB_HISTORY_MAX_ENTRIES,
@@ -16,6 +12,34 @@ import type { SessionFileCatalog, SessionRecord } from "./server-types.js";
  * record.history, record.historyReady, and record.historyBytes through
  * replaceRecordHistory.
  */
+function activeBranchEntries(entries: readonly unknown[]): unknown[] {
+  const byId = new Map(
+    entries.flatMap((entry) => {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        typeof (entry as { id?: unknown }).id !== "string"
+      )
+        return [];
+      return [[(entry as { id: string }).id, entry] as const];
+    }),
+  );
+  let current = entries.at(-1) as
+    | { id?: unknown; parentId?: unknown }
+    | undefined;
+  const branch: unknown[] = [];
+  const seen = new Set<string>();
+  while (current && typeof current.id === "string" && !seen.has(current.id)) {
+    seen.add(current.id);
+    branch.push(current);
+    if (typeof current.parentId !== "string") break;
+    current = byId.get(current.parentId) as
+      | { id?: unknown; parentId?: unknown }
+      | undefined;
+  }
+  return branch.reverse();
+}
+
 export function createSessionHistory(options: { catalog: SessionFileCatalog }) {
   const { parseSessionFile, isRecord } = options.catalog;
 
@@ -61,10 +85,7 @@ export function createSessionHistory(options: { catalog: SessionFileCatalog }) {
     if (record.file) {
       const scan = parseSessionFile(record.file);
       if (scan) {
-        replaceRecordHistory(
-          record,
-          buildContextEntries(scan.history as SessionEntry[]),
-        );
+        replaceRecordHistory(record, activeBranchEntries(scan.history));
         return [...record.history];
       }
     }

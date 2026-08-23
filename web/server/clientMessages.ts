@@ -278,7 +278,7 @@ export function createClientMessages(options: {
         const previousSessionId = record.id;
         const data = await routeCommand(record, message.command);
         if (message.command.type !== "abort")
-          await refreshManagedSession(record);
+          await refreshManagedSession(record, message.command.type === "clear");
         const responseData =
           record.id !== previousSessionId &&
           (message.command.type === "clone" ||

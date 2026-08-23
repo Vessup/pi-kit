@@ -81,6 +81,9 @@ export function compactionSummaryHistoryEntry(
     id: `web-compaction-${typeof entry.id === "string" ? entry.id : fallbackIndex}`,
     parentId: null,
     timestamp,
+    ...(isClearBoundaryCompaction(entry)
+      ? { details: { clearContextBoundary: true } }
+      : {}),
     message: {
       role: "assistant",
       content: [
@@ -92,9 +95,13 @@ export function compactionSummaryHistoryEntry(
 }
 
 function isClearBoundaryCompaction(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (entry.type === "compaction")
+    return (
+      isRecord(entry.details) && entry.details.clearContextBoundary === true
+    );
   return (
-    isRecord(entry) &&
-    entry.type === "compaction" &&
+    entry.type === "message" &&
     isRecord(entry.details) &&
     entry.details.clearContextBoundary === true
   );
@@ -161,18 +168,13 @@ export function boundedWebHistory(
   selected.reverse();
   if (summaryForOutput) {
     const summaryIndex = visible.indexOf(summary as RecordValue);
-    if (preserveTranscript) {
-      const insertionIndex = selected.findIndex(
-        ({ index }) => index > summaryIndex,
-      );
-      selected.splice(
-        insertionIndex < 0 ? selected.length : insertionIndex,
-        0,
-        { entry: summaryForOutput.entry, index: summaryIndex },
-      );
-    } else {
-      selected.unshift({ entry: summaryForOutput.entry, index: summaryIndex });
-    }
+    const insertionIndex = selected.findIndex(
+      ({ index }) => index > summaryIndex,
+    );
+    selected.splice(insertionIndex < 0 ? selected.length : insertionIndex, 0, {
+      entry: summaryForOutput.entry,
+      index: summaryIndex,
+    });
   }
   return selected.map(({ entry }) => entry);
 }

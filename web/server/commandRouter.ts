@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { isWebClearContextCommand } from "../clear-command.js";
 import { isPrivateWebSessionCommand } from "../compact-command.js";
 import type {
   ClientCommandMessage,
@@ -433,6 +434,15 @@ export function createCommandRouter(options: {
     ) {
       return await routeQueueCommand(record, command);
     }
+    if (command.type === "clear") {
+      const settled =
+        (record.status === "idle" || record.status === "error") &&
+        record.agentRunning !== true;
+      if (!settled || hasActiveWebSubagents(record.subagents))
+        throw new Error(
+          "Wait for Pi and its subagents to become idle before clearing context",
+        );
+    }
     if (command.type === "reload" && record.managed) {
       const settled =
         (record.status === "idle" || record.status === "error") &&
@@ -573,7 +583,8 @@ export function createCommandRouter(options: {
               isPrivateWebSessionCommand(command.name) ||
               (command.source !== "extension" &&
                 command.source !== "prompt" &&
-                command.source !== "skill")
+                command.source !== "skill") ||
+              (command.name === "clear" && !isWebClearContextCommand(command))
             )
               return [];
             return [
@@ -712,7 +723,10 @@ export function createCommandRouter(options: {
           return await record.managed.compact(command.customInstructions);
         case "clear": {
           const result = await record.managed.clear();
-          await refreshManagedSession(record);
+          // The boundary has already been verified by ManagedRpcSession.clear;
+          // a metadata/history refresh is useful but must not turn a successful
+          // user action into a retryable clear failure.
+          await refreshManagedSession(record, true);
           return result;
         }
         case "extension_ui_response":
