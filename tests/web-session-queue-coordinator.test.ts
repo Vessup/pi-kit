@@ -234,6 +234,20 @@ test("queued clear executes as a control command and announces completion", asyn
   coordinator.cancelWebQueueWork(target);
 });
 
+test("queue edits reject clear arguments", async () => {
+  const target = record([{ id: "clear", message: "/clear" }]);
+  const { coordinator, deliveries } = setup(target);
+
+  await expect(
+    coordinator.routeQueueCommand(target, {
+      type: "replace_queue",
+      queue: [{ id: "clear", message: "/clear unexpected" }],
+    }),
+  ).rejects.toThrow("/clear does not accept arguments");
+  expect(target.queue).toEqual([{ id: "clear", message: "/clear" }]);
+  expect(deliveries).toEqual([]);
+});
+
 test("queued control commands cannot be converted into steering prompts", async () => {
   const target = record(
     [{ id: "compact", message: "/compact preserve names" }],

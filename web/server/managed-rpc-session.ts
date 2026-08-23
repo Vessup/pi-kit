@@ -4,7 +4,12 @@ import { fileURLToPath } from "node:url";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { WEB_CLEAR_CONTEXT_ENTRY } from "../clear-command.js";
 import { WEB_COMPACT_EXTENSION_COMMAND } from "../compact-command.js";
-import { boundedWebHistory, messagesToWebHistory } from "../history.js";
+import {
+  boundedWebHistory,
+  messagesToWebHistory,
+  WEB_HISTORY_MAX_BYTES,
+  WEB_HISTORY_MAX_ENTRIES,
+} from "../history.js";
 import type { RpcSessionCommand } from "../protocol.js";
 import { SerializedWriter } from "./serialized-writer.js";
 
@@ -75,6 +80,44 @@ function isUnsupportedGetEntriesError(error: unknown): boolean {
     error instanceof CommandRejectedError &&
     error.message.includes("Unknown command: get_entries")
   );
+}
+
+function boundedRawHistorySuffix(
+  entries: readonly SessionEntry[],
+): SessionEntry[] {
+  const retained: SessionEntry[] = [];
+  let bytes = 2;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (retained.length >= WEB_HISTORY_MAX_ENTRIES) break;
+    const entry = entries[index];
+    const serialized = JSON.stringify(entry);
+    if (serialized === undefined) continue;
+    const entryBytes = encoder.encode(serialized).byteLength;
+    if (
+      entryBytes + 2 > WEB_HISTORY_MAX_BYTES ||
+      bytes + entryBytes + 1 > WEB_HISTORY_MAX_BYTES
+    )
+      break;
+    retained.push(entry);
+    bytes += entryBytes + 1;
+  }
+  retained.reverse();
+  return retained;
+}
+
+function hasCompleteActiveBranch(
+  entries: readonly SessionEntry[],
+  leafId: string | null,
+): boolean {
+  if (leafId === null) return true;
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  let current = byId.get(leafId);
+  if (!current) return false;
+  while (current.parentId) {
+    current = byId.get(current.parentId);
+    if (!current) return false;
+  }
+  return true;
 }
 
 function activeBranchEntries(
@@ -644,7 +687,7 @@ export class ManagedRpcSession {
     if (!Array.isArray(snapshot.entries))
       throw new Error("Pi returned an invalid get_entries response");
     this.webHistorySupportsEntries = true;
-    const entries = [
+    let entries = [
       ...this.webHistoryEntries,
       ...(snapshot.entries as SessionEntry[]),
     ];
@@ -656,15 +699,19 @@ export class ManagedRpcSession {
       if (!Array.isArray(full.entries))
         throw new Error("Pi returned an invalid get_entries response");
       snapshot = full;
-      this.webHistoryEntries = full.entries as SessionEntry[];
-    } else {
-      this.webHistoryEntries = entries;
+      entries = full.entries as SessionEntry[];
     }
+    if (!hasCompleteActiveBranch(entries, snapshot.leafId)) {
+      const full = await this.getEntries();
+      if (!Array.isArray(full.entries))
+        throw new Error("Pi returned an invalid get_entries response");
+      snapshot = full;
+      entries = full.entries as SessionEntry[];
+    }
+    this.webHistoryEntries = boundedRawHistorySuffix(entries);
     const last = snapshot.entries.at(-1) as { id?: unknown } | undefined;
     if (typeof last?.id === "string") this.webHistoryCursor = last.id;
-    return boundedWebHistory(
-      activeBranchEntries(this.webHistoryEntries, snapshot.leafId),
-    );
+    return boundedWebHistory(activeBranchEntries(entries, snapshot.leafId));
   }
 
   async getSessionStats(): Promise<Record<string, unknown>> {

@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { boundedWebHistory, messagesToWebHistory } from "../web/history.ts";
+import {
+  boundedWebHistory,
+  messagesToWebHistory,
+  WEB_HISTORY_MAX_ENTRIES,
+} from "../web/history.ts";
 import {
   CommandRejectedError,
   ManagedRpcSession,
@@ -158,6 +162,34 @@ test("managed web history follows the active branch and fetches later entries in
   );
   expect(JSON.stringify(await session.getWebHistory())).toContain("continued");
   expect(calls).toEqual([undefined, "active"]);
+});
+
+test("managed initial raw history cache stays bounded", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  const entries = Array.from(
+    { length: WEB_HISTORY_MAX_ENTRIES + 100 },
+    (_, index) => ({
+      id: `entry-${index}`,
+      type: "message",
+      parentId: index > 0 ? `entry-${index - 1}` : null,
+      message: { role: "assistant", content: `message ${index}` },
+    }),
+  );
+  session.getEntries = async () => ({
+    entries,
+    leafId: `entry-${entries.length - 1}`,
+  });
+
+  await session.getWebHistory();
+
+  const cache = (session as unknown as { webHistoryEntries: unknown[] })
+    .webHistoryEntries;
+  expect(cache).toHaveLength(WEB_HISTORY_MAX_ENTRIES);
+  expect(cache[0]).toMatchObject({ id: "entry-100" });
 });
 
 test("managed clear waits for a newly appended context boundary", async () => {

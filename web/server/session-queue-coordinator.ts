@@ -1,4 +1,4 @@
-import { isWebClearCommand } from "../clear-command.js";
+import { isWebClearCommand, isWebClearInvocation } from "../clear-command.js";
 import { parseWebCompactCommand } from "../compact-command.js";
 import type {
   ClientCommandMessage,
@@ -406,6 +406,11 @@ export function createSessionQueueCoordinator(
     broadcastQueueDelivery(record, item, "started");
     try {
       const compact = parseWebCompactCommand(item.message);
+      if (
+        isWebClearInvocation(item.message) &&
+        !isWebClearCommand(item.message)
+      )
+        throw new Error("/clear does not accept arguments");
       if (isWebClearCommand(item.message)) {
         if (item.images?.length)
           throw new Error("/clear does not accept image attachments");
@@ -575,10 +580,15 @@ export function createSessionQueueCoordinator(
           );
         }
         if (
-          isWebClearCommand(queued.message) ||
+          isWebClearInvocation(queued.message) ||
           isWebReloadCommand(queued.message) ||
           parseWebCompactCommand(queued.message)
         ) {
+          if (
+            isWebClearInvocation(queued.message) &&
+            !isWebClearCommand(queued.message)
+          )
+            throw new Error("/clear does not accept arguments");
           throw new Error(
             `${queued.message.split(/\s/, 1)[0]} must remain queued until the current run settles`,
           );
@@ -699,6 +709,11 @@ export function createSessionQueueCoordinator(
         for (const replacement of command.queue) {
           if (seenIds.has(replacement.id))
             throw new Error(`Duplicate queue item ${replacement.id}`);
+          if (
+            isWebClearInvocation(replacement.message) &&
+            !isWebClearCommand(replacement.message)
+          )
+            throw new Error("/clear does not accept arguments");
           if (
             isWebClearCommand(replacement.message) &&
             replacement.images?.length
