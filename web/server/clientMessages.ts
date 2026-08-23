@@ -1,4 +1,4 @@
-import { isWebClearCommand } from "../clear-command.js";
+import { isWebClearCommand, isWebClearInvocation } from "../clear-command.js";
 import { parseWebCompactCommand } from "../compact-command.js";
 import type {
   ClientToServerMessage,
@@ -126,6 +126,8 @@ export function createClientMessages(options: {
         if (!record) throw new Error(`Unknown session: ${message.sessionId}`);
         const normalizedPrompt = message.message.trim();
         const clear = isWebClearCommand(normalizedPrompt);
+        if (isWebClearInvocation(normalizedPrompt) && !clear)
+          throw new Error("/clear does not accept arguments");
         const reload = isWebReloadCommand(normalizedPrompt);
         const compact = parseWebCompactCommand(normalizedPrompt);
         const worktree = parseWorktreeInvocation(message.message);

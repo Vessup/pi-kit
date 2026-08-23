@@ -2,7 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isWebClearCommand } from "../web/clear-command.ts";
+import {
+  isWebClearCommand,
+  isWebClearInvocation,
+} from "../web/clear-command.ts";
 import {
   includeWebCompactCommand,
   parseWebCompactCommand,
@@ -82,6 +85,9 @@ test("web clear routing only accepts the exact command", () => {
   expect(isWebClearCommand("/clear   ")).toBe(true);
   expect(isWebClearCommand("/clear now")).toBe(false);
   expect(isWebClearCommand("please /clear")).toBe(false);
+  expect(isWebClearInvocation("/clear now")).toBe(true);
+  expect(isWebClearInvocation("/clear")).toBe(true);
+  expect(isWebClearInvocation("/clearance")).toBe(false);
 });
 
 test("web reload routing only accepts the exact built-in command", () => {

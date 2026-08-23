@@ -514,6 +514,42 @@ test("native sessions route web clear and announce completion", async () => {
     response: { cleared: true },
     completion: "Context cleared.",
   });
+  const invalidClear = new Promise<string>((resolve, reject) => {
+    const client = browserSocket(`${socketUrl}/ws/client`);
+    const requestId = crypto.randomUUID();
+    const timeout = setTimeout(() => {
+      client.close();
+      reject(new Error("invalid clear response timed out"));
+    }, 3_000);
+    client.onopen = () => client.send(JSON.stringify({ type: "client.hello" }));
+    client.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        success?: boolean;
+        error?: string;
+      };
+      if (message.type === "server.snapshot") {
+        client.send(
+          JSON.stringify({
+            type: "client.prompt",
+            requestId,
+            sessionId,
+            message: "/clear unexpected",
+            images: [],
+          }),
+        );
+        return;
+      }
+      if (message.type !== "server.response" || message.requestId !== requestId)
+        return;
+      clearTimeout(timeout);
+      client.close();
+      if (message.success) reject(new Error("invalid clear was accepted"));
+      else resolve(message.error ?? "");
+    };
+  });
+  await expect(invalidClear).resolves.toBe("/clear does not accept arguments");
   agent.close();
 }, 10_000);
 

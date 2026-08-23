@@ -124,12 +124,18 @@ export function boundedWebHistory(
     }
     return isRecord(entry) && entry.type === "message" ? [entry] : [];
   });
-  const summary = visible.find(
-    (entry) =>
+  let summary: RecordValue | undefined;
+  for (let index = visible.length - 1; index >= 0; index -= 1) {
+    const entry = visible[index];
+    if (
       isRecord(entry) &&
       typeof entry.id === "string" &&
-      entry.id.startsWith("web-compaction-"),
-  );
+      entry.id.startsWith("web-compaction-")
+    ) {
+      summary = entry;
+      break;
+    }
+  }
   const sanitizedSummary = summary
     ? sanitizedEntry(summary, maxBytes)
     : undefined;

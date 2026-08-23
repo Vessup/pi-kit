@@ -59,6 +59,35 @@ test("web history keeps the transcript across a clear-boundary compaction", () =
   expect(JSON.stringify(history)).toContain("new transcript");
 });
 
+test("web history reserves the newest summary after a clear boundary", () => {
+  const history = boundedWebHistory(
+    [
+      message("old", "old transcript"),
+      {
+        type: "compaction",
+        id: "clear-compaction",
+        summary: "obsolete clear summary",
+        details: { clearContextBoundary: true },
+      },
+      message("middle", "middle transcript"),
+      {
+        type: "compaction",
+        id: "latest-compaction",
+        summary: "latest summary",
+      },
+      message("new", "new transcript"),
+    ],
+    { maxEntries: 2 },
+  );
+
+  expect(history.map((item) => (item as { id?: string }).id)).toEqual([
+    "web-compaction-latest-compaction",
+    "new",
+  ]);
+  expect(JSON.stringify(history)).toContain("latest summary");
+  expect(JSON.stringify(history)).not.toContain("obsolete clear summary");
+});
+
 test("web history keeps transcript messages across a clear-context marker", () => {
   const history = boundedWebHistory([
     message("old", "old transcript"),
