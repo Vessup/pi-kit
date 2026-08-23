@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   commandHelloType,
   createSession,
+  healthSupportsCheckoutBranches,
   healthSupportsWorktreeRefs,
   sendSessionCommand,
   sessionCommandTimeout,
@@ -20,6 +21,14 @@ test("one-shot commands fall back across an older daemon protocol", () => {
   ).toBe(true);
   expect(
     healthSupportsWorktreeRefs({ capabilities: { commandHello: true } }),
+  ).toBe(false);
+  expect(
+    healthSupportsCheckoutBranches({
+      capabilities: { checkoutBranches: true },
+    }),
+  ).toBe(true);
+  expect(
+    healthSupportsCheckoutBranches({ capabilities: { worktreeRefs: true } }),
   ).toBe(false);
 });
 
@@ -54,6 +63,48 @@ test("clone and fork outlive the server's 30-second operation bound", () => {
     10 * 60_000,
   );
   expect(sessionCommandTimeout({ type: "abort" })).toBe(35_000);
+});
+
+test("checkout-branch creation requires an updated daemon and preserves the request", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; body?: string }> = [];
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    requests.push({
+      url: String(input),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    });
+    if (String(input) === "/api/health")
+      return Response.json({ capabilities: { checkoutBranches: true } });
+    return Response.json({ session: { id: "session-1" } });
+  }) as typeof fetch;
+  try {
+    await createSession({
+      cwd: "/repo",
+      checkoutBranch: "owner/topic",
+      checkoutStartPoint: "origin/owner/topic",
+    });
+    expect(requests.map((request) => request.url)).toEqual([
+      "/api/health",
+      "/api/sessions",
+    ]);
+    expect(JSON.parse(requests[1]?.body ?? "null")).toEqual({
+      cwd: "/repo",
+      checkoutBranch: "owner/topic",
+      checkoutStartPoint: "origin/owner/topic",
+    });
+
+    requests.length = 0;
+    globalThis.fetch = (async () =>
+      Response.json({ capabilities: {} })) as typeof fetch;
+    await expect(
+      createSession({ cwd: "/repo", checkoutBranch: "topic" }),
+    ).rejects.toThrow("must be updated");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("worktree capability is refreshed for each create request", async () => {

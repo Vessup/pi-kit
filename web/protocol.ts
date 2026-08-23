@@ -541,6 +541,10 @@ export type CreateSessionRequest = {
   /** Repository or directory in which to start the session. */
   cwd: string;
   name?: string;
+  /** Existing local branch to check out without creating a managed worktree. */
+  checkoutBranch?: string;
+  /** Ref/commit for a missing checkoutBranch; remote-tracking refs configure upstream. */
+  checkoutStartPoint?: string;
   /** When present, create this managed worktree directory before starting the session. */
   worktreeName?: string;
   /** Local branch to reuse or create; defaults to worktreeName. */
