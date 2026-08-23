@@ -54,6 +54,8 @@ export type ClassificationLogEntry = {
   tier: string;
   /** The thinking level actually applied - a model's own `effort` override, or `tier` when it has none. */
   effort: string;
+  /** Whether this decision used the first-turn agent, fast evaluator, a pin, or runtime fallback. */
+  mode?: "agent" | "fast" | "pinned" | "fallback";
   model: ModelIdentity;
 };
 
@@ -68,7 +70,13 @@ export function truncateForLog(
   return collapsed.length > limit ? `${collapsed.slice(0, limit)}…` : collapsed;
 }
 
-export type UsageDelta = { input: number; output: number; cost: number };
+export type UsageDelta = {
+  /** Defaults to one for ordinary model calls; agent classifiers can aggregate several. */
+  requests?: number;
+  input: number;
+  output: number;
+  cost: number;
+};
 
 export type QuotaReconciliationResult = {
   exhausted: boolean;
@@ -123,24 +131,41 @@ export function pickHealthy(
   return models.find((model) => isHealthy(state, modelKey(model), now));
 }
 
-export function applySuccess(
+export function applyUsage(
   state: AutoRouterHealthState,
   key: string,
   usage: UsageDelta,
 ): AutoRouterHealthState {
   const previous = state[key] ?? defaultEntry();
-  const entry: ModelHealthEntry = {
-    ...previous,
-    consecutiveFailures: 0,
-    cooldownUntil: undefined,
-    totals: {
-      requests: previous.totals.requests + 1,
-      input: previous.totals.input + usage.input,
-      output: previous.totals.output + usage.output,
-      cost: previous.totals.cost + usage.cost,
+  return {
+    ...state,
+    [key]: {
+      ...previous,
+      totals: {
+        requests: previous.totals.requests + (usage.requests ?? 1),
+        input: previous.totals.input + usage.input,
+        output: previous.totals.output + usage.output,
+        cost: previous.totals.cost + usage.cost,
+      },
     },
   };
-  return { ...state, [key]: entry };
+}
+
+export function applySuccess(
+  state: AutoRouterHealthState,
+  key: string,
+  usage: UsageDelta,
+): AutoRouterHealthState {
+  const withUsage = applyUsage(state, key, usage);
+  const entry = withUsage[key] ?? defaultEntry();
+  return {
+    ...withUsage,
+    [key]: {
+      ...entry,
+      consecutiveFailures: 0,
+      cooldownUntil: undefined,
+    },
+  };
 }
 
 /** Apply a provider HTTP response outcome. `status` in `[200,300)` is treated as success with no usage delta (see `applySuccess` for usage accounting). */
@@ -272,6 +297,13 @@ function parseClassifications(value: unknown): ClassificationLogEntry[] {
       // Back-compat: entries logged before the `effort` field existed default to the tier name,
       // matching what actually ran for them at the time.
       effort: typeof raw.effort === "string" ? raw.effort : raw.tier,
+      mode:
+        raw.mode === "agent" ||
+        raw.mode === "fast" ||
+        raw.mode === "pinned" ||
+        raw.mode === "fallback"
+          ? raw.mode
+          : undefined,
       model: { provider: raw.model.provider, id: raw.model.id },
     });
   }
@@ -350,6 +382,11 @@ export class AutoRouterHealthStore {
     return pickHealthy(this.state, models, now);
   }
 
+  recordUsage(key: string, usage: UsageDelta): void {
+    this.state = applyUsage(this.state, key, usage);
+    this.scheduleSave();
+  }
+
   recordSuccess(key: string, usage: UsageDelta): void {
     this.state = applySuccess(this.state, key, usage);
     this.scheduleSave();
@@ -384,6 +421,7 @@ export class AutoRouterHealthStore {
       level: entry.level,
       tier: entry.tier,
       effort: entry.effort,
+      mode: entry.mode,
       model: entry.model,
     };
     this.classifications = [...this.classifications, full].slice(

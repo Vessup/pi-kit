@@ -199,7 +199,12 @@ test("classifyTurnComplexity surfaces usage from the response when present", asy
     "medium",
   );
   expect(result.level).toBe("low");
-  expect(result.usage).toEqual({ input: 42, output: 7, cost: 0.002 });
+  expect(result.usage).toEqual({
+    requests: 1,
+    input: 42,
+    output: 7,
+    cost: 0.002,
+  });
 });
 
 test("classifyTurnComplexity notes attached images in the classification prompt", async () => {

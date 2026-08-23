@@ -1,6 +1,7 @@
 import {
   type Api,
   clampThinkingLevel,
+  type ImageContent,
   getSupportedThinkingLevels,
   type Model,
 } from "@earendil-works/pi-ai";
@@ -14,10 +15,15 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
+import { assistantTerminalNotice } from "../web/assistant-message.js";
 import {
   AUTO_ROUTER_ACTIVE_ENTRY,
   lastAutoRoutedModelFromEntries,
 } from "../web/model-status.js";
+import {
+  classifyFirstTurnWithAgent,
+  type AgentClassificationRequest,
+} from "./auto-router-agent-classify.js";
 import { classifyTurnComplexity } from "./auto-router-classify.js";
 import {
   AutoRouterHealthStore,
@@ -104,6 +110,66 @@ function resolveAvailableModels(
 
 type AutoState = { active: boolean; pinnedTier: AutoRouterEffortLevel | undefined };
 
+const LINEAR_REFERENCE_PATTERN =
+  /(?:linear\.app\/\S*|\blinear\s+(?:issues?|tickets?)\b|\blinear\s+(?:ticket\s+)?[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+\b|\/skill:linear(?:-cli)?\b)/i;
+
+export function linearIssueIds(prompt: string): string[] {
+  if (!LINEAR_REFERENCE_PATTERN.test(prompt)) return [];
+  const anchoredIds = [
+    /linear\.app\/\S*?\bissue\/([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\blinear\s+(?:issues?|tickets?)\s*:?\s*([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\blinear\s+([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+    /\/skill:linear(?:-cli)?\b\s*([A-Za-z][A-Za-z0-9]{1,9}-[0-9]+)\b/gi,
+  ].flatMap((pattern) =>
+    Array.from(prompt.matchAll(pattern)).flatMap((match) =>
+      match[1] ? [match[1].toUpperCase()] : [],
+    ),
+  );
+  const teamPrefixes = new Set(
+    anchoredIds.flatMap((id) => {
+      const separator = id.indexOf("-");
+      return separator > 0 ? [id.slice(0, separator)] : [];
+    }),
+  );
+  if (teamPrefixes.size === 0) return [];
+  return [
+    ...new Set(
+      Array.from(
+        prompt.matchAll(/\b([A-Za-z][A-Za-z0-9]{1,9})-[0-9]+\b/g),
+      ).flatMap((match) => {
+        const issueId = match[0]?.toUpperCase();
+        const prefix = match[1]?.toUpperCase();
+        return issueId && prefix && teamPrefixes.has(prefix) ? [issueId] : [];
+      }),
+    ),
+  ];
+}
+
+export function referencesLinearIssue(prompt: string): boolean {
+  return LINEAR_REFERENCE_PATTERN.test(prompt);
+}
+
+export function isFirstMeaningfulSessionTurn(
+  entries: readonly unknown[],
+): boolean {
+  return !entries.some((entry) => {
+    if (!isRecord(entry) || typeof entry.type !== "string") return false;
+    return (
+      entry.type === "message" ||
+      entry.type === "custom_message" ||
+      entry.type === "compaction" ||
+      entry.type === "branch_summary"
+    );
+  });
+}
+
+function routingSessionEntries(ctx: ExtensionContext): readonly unknown[] {
+  const manager = ctx.sessionManager as typeof ctx.sessionManager & {
+    getBranch?: () => readonly unknown[];
+  };
+  return manager.getBranch?.() ?? manager.getEntries();
+}
+
 function restoreAutoState(ctx: ExtensionContext): AutoState {
   const entries = ctx.sessionManager.getEntries();
   for (let index = entries.length - 1; index >= 0; index--) {
@@ -156,7 +222,20 @@ function placeholderModel(id: string, name: string) {
   };
 }
 
-export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
+export type AutoRouterDependencies = {
+  classifyFirstTurn: (
+    request: AgentClassificationRequest,
+  ) => ReturnType<typeof classifyFirstTurnWithAgent>;
+};
+
+const DEFAULT_DEPENDENCIES: AutoRouterDependencies = {
+  classifyFirstTurn: classifyFirstTurnWithAgent,
+};
+
+export default async function autoRouter(
+  pi: ExtensionAPI,
+  dependencies: AutoRouterDependencies = DEFAULT_DEPENDENCIES,
+): Promise<void> {
   // Read once at startup (not re-read later) to decide which per-tier "Auto (<tier>)" picker
   // entries to register - config changes after this need a process restart to pick up new
   // tiers, same as any other extension code change.
@@ -182,11 +261,30 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
    * every turn routes within that tier directly, skipping classification entirely. */
   let pinnedTier: AutoRouterEffortLevel | undefined;
   let routingInFlight = false;
+  let modelTransitionTarget: Model<Api> | undefined;
+  let manualModelOverride: Model<Api> | undefined;
+  let activeSessionModel: Model<Api> | undefined;
+  let sessionGeneration = 0;
   let modelTransitionTail = Promise.resolve();
   let compactionLease = false;
   let preflightPromptRouted = false;
+  let firstTurnAgentRoutingPending = false;
+  let firstTurnRawPrompt: string | undefined;
   let postTurnCompactionRoutePending = false;
   let postTurnCompactionPreviousRoute: string | undefined;
+  let runtimeGeneration = 0;
+  let modelSelectionGeneration = 0;
+  let pendingRuntimeFailure:
+    | { model: ModelIdentity; errorMessage?: string; generation: number }
+    | undefined;
+  const runtimeFallbackTried = new Set<string>();
+  let lastAutoRoute:
+    | {
+        model: Model<Api>;
+        tier: AutoRouterEffortLevel;
+        effort: AutoRouterEffortLevel;
+      }
+    | undefined;
   const healthStore = new AutoRouterHealthStore();
 
   async function withModelTransition<T>(operation: () => Promise<T>): Promise<T> {
@@ -217,6 +315,31 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     return pinnedTier ? pinnedModelId(pinnedTier) : AUTO_MODEL_ID;
   }
 
+  async function restoreManualModelOverride(
+    pi: ExtensionAPI,
+  ): Promise<void> {
+    const override = manualModelOverride;
+    manualModelOverride = undefined;
+    if (override && (await pi.setModel(override))) activeSessionModel = override;
+  }
+
+  async function restoreCurrentSessionModel(pi: ExtensionAPI): Promise<void> {
+    while (activeSessionModel) {
+      const restore = activeSessionModel;
+      const restoreSessionGeneration = sessionGeneration;
+      const restoreSelectionGeneration = modelSelectionGeneration;
+      modelTransitionTarget = restore;
+      await pi.setModel(restore);
+      if (
+        sessionGeneration === restoreSessionGeneration &&
+        modelSelectionGeneration === restoreSelectionGeneration
+      ) {
+        activeSessionModel = restore;
+        return;
+      }
+    }
+  }
+
   /** Swap `ctx.model` back to the inert Auto placeholder (whichever one is selected - adaptive or a pinned tier) once a turn is fully done, so `/model` keeps showing it selected instead of whichever real model just handled the turn. */
   async function revertToAutoPlaceholder(
     pi: ExtensionAPI,
@@ -227,16 +350,25 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
       currentAutoModelId(),
     );
     if (!placeholder) return;
+    const expectedSessionGeneration = sessionGeneration;
     await withModelTransition(async () => {
       routingInFlight = true;
+      modelTransitionTarget = placeholder;
       publishModelRouting(pi, ctx, true);
       try {
-        await pi.setModel(placeholder);
+        const success = await pi.setModel(placeholder);
+        if (sessionGeneration !== expectedSessionGeneration) {
+          await restoreCurrentSessionModel(pi);
+          return;
+        }
+        if (success) activeSessionModel = placeholder;
       } finally {
         routingInFlight = false;
+        modelTransitionTarget = undefined;
         publishModelRouting(pi, ctx, false);
       }
     });
+    await restoreManualModelOverride(pi);
   }
 
   function clearFooter(): void {
@@ -338,12 +470,15 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     ctx: ExtensionContext,
     settings: AutoRouterSettings,
     tier: AutoRouterEffortLevel,
+    excludedModels: ReadonlySet<string> = new Set(),
   ):
     | { model: Model<Api>; tier: AutoRouterEffortLevel; effort: AutoRouterEffortLevel }
     | undefined {
     for (const candidateTier of [tier, ...escalationTiers(settings, tier)]) {
       const refs = settings.efforts[candidateTier]?.models ?? [];
-      const available = resolveAvailableModels(ctx.modelRegistry, refs);
+      const available = resolveAvailableModels(ctx.modelRegistry, refs).filter(
+        (model) => !excludedModels.has(modelKey(model)),
+      );
       const healthy = healthStore.pickHealthy(available);
       if (healthy) {
         const model = available.find(
@@ -366,7 +501,9 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     // `tier`, since mislabeling it would apply the wrong thinking level to the model in use.
     const ownRefs = settings.efforts[tier]?.models;
     let fallback = ownRefs
-      ? resolveAvailableModels(ctx.modelRegistry, ownRefs)[0]
+      ? resolveAvailableModels(ctx.modelRegistry, ownRefs).find(
+          (model) => !excludedModels.has(modelKey(model)),
+        )
       : undefined;
     let fallbackTier = tier;
     let fallbackRefs = ownRefs ?? [];
@@ -374,7 +511,9 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
       for (const candidateTier of AUTO_ROUTER_EFFORT_ORDER) {
         const refs = settings.efforts[candidateTier]?.models;
         if (!refs) continue;
-        const candidate = resolveAvailableModels(ctx.modelRegistry, refs)[0];
+        const candidate = resolveAvailableModels(ctx.modelRegistry, refs).find(
+          (model) => !excludedModels.has(modelKey(model)),
+        );
         if (candidate) {
           fallback = candidate;
           fallbackTier = candidateTier;
@@ -396,22 +535,9 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
         effort: resolveEffort(fallbackRefs, fallback, fallbackTier),
       };
     }
-    // Nothing configured for Auto at all (or resolvable) - the "auto" placeholder has no real
-    // backend, so leaving it selected here would send the actual request to it and fail with a
-    // connection error instead of a clear message. Fall back to any authenticated model in the
-    // whole catalog rather than ever letting a turn run against the placeholder.
-    const anyModel = ctx.modelRegistry
-      .getAvailable()
-      .find((candidate) => candidate.provider !== AUTO_PROVIDER_ID);
-    if (anyModel) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Auto has no configured models. Add an \`autoRouter\` entry to ~/.pi/agent/settings.json — falling back to ${anyModel.provider}/${anyModel.id} for now.`,
-          "warning",
-        );
-      }
-      return { model: anyModel, tier, effort: tier };
-    }
+    // Never dispatch an arbitrary model from the registry. Auto must only use models that are
+    // explicitly listed in autoRouter; if the config is empty, stale, or none of its entries can
+    // be resolved, the caller will stop the turn with a clear configuration warning.
     return undefined;
   }
 
@@ -431,9 +557,11 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     ctx: ExtensionContext,
     model: Model<Api>,
     effort: AutoRouterEffortLevel,
+    expectedSessionGeneration: number = sessionGeneration,
   ): Promise<boolean> {
-    return withModelTransition(async () => {
+    const applied = await withModelTransition(async () => {
       routingInFlight = true;
+      modelTransitionTarget = model;
       publishModelRouting(pi, ctx, true);
       try {
         const success = await pi.setModel(model);
@@ -446,13 +574,22 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
           }
           return false;
         }
-        await pi.setThinkingLevel(resolveSupportedEffort(ctx, model, effort));
+        if (sessionGeneration !== expectedSessionGeneration) {
+          await restoreCurrentSessionModel(pi);
+          return false;
+        }
+        activeSessionModel = model;
+        if (!manualModelOverride)
+          pi.setThinkingLevel(resolveSupportedEffort(ctx, model, effort));
         return true;
       } finally {
         routingInFlight = false;
+        modelTransitionTarget = undefined;
         publishModelRouting(pi, ctx, false);
       }
     });
+    await restoreManualModelOverride(pi);
+    return applied;
   }
 
   async function routeForCompaction(
@@ -477,8 +614,13 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     pi: ExtensionAPI,
     ctx: ExtensionContext,
     prompt: string,
-    hasImages: boolean,
+    images: ImageContent[] | undefined,
+    classificationMode: "agent" | "fast" = "fast",
+    requiresIssueContext: boolean = false,
+    allowedIssueIds: string[] = [],
   ): Promise<boolean> {
+    const sessionGenerationAtStart = sessionGeneration;
+    const selectionGenerationAtStart = modelSelectionGeneration;
     const settings = await readAutoRouterSettings();
 
     let tier: AutoRouterEffortLevel;
@@ -514,22 +656,34 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
           classifierModel,
           resolveEffort(classifierRefs, classifierModel, "medium"),
         );
-        const result = await classifyTurnComplexity(
-          ctx.modelRegistry,
-          classifierModel,
-          prompt,
-          hasImages,
-          classifierEffort,
-        );
+        const result =
+          classificationMode === "agent"
+            ? await dependencies.classifyFirstTurn({
+                ctx,
+                model: classifierModel,
+                prompt,
+                images,
+                reasoningEffort: classifierEffort,
+                requiresIssueContext,
+                allowedIssueIds,
+              })
+            : await classifyTurnComplexity(
+                ctx.modelRegistry,
+                classifierModel,
+                prompt,
+                Boolean(images?.length),
+                classifierEffort,
+              );
         classifiedLevel = result.level;
         classifierReply = result.reply;
         if (result.usage) {
-          healthStore.recordSuccess(modelKey(classifierModel), result.usage);
+          if (result.failed)
+            healthStore.recordUsage(modelKey(classifierModel), result.usage);
+          else healthStore.recordSuccess(modelKey(classifierModel), result.usage);
         }
-        // The classifier defaulting to `medium` isn't a real judgment of this turn's complexity
-        // when it failed to answer at all - that's silently indistinguishable from a genuine
-        // medium verdict otherwise, which is exactly what let a sustained classifier failure go
-        // unnoticed. Surface it visibly rather than let it pass as ordinary routing.
+        // A classifier fallback isn't a real judgment of this turn's complexity when it failed
+        // to answer or could not resolve required issue context. Surface it visibly rather than
+        // let it pass as ordinary routing.
         if (result.failed && ctx.hasUI) {
           // A failed reply can now run up to CLASSIFY_MAX_TOKENS long (e.g. a reasoning model
           // that never got to its answer) - bound it here the same way it's already bounded for
@@ -540,21 +694,59 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
           );
         }
       }
-      level = classifiedLevel;
-      tier = resolveEffortTier(settings, classifiedLevel);
+      if (sessionGeneration !== sessionGenerationAtStart) return false;
+      if (
+        modelSelectionGeneration !== selectionGenerationAtStart &&
+        !autoActive
+      ) {
+        // The user explicitly left Auto while classification was running. Keep their selection
+        // and let this already-accepted prompt continue on it instead of applying a stale route.
+        return true;
+      }
+      if (
+        modelSelectionGeneration !== selectionGenerationAtStart &&
+        pinnedTier
+      ) {
+        // A pinned Auto selection made while adaptive classification was running wins too.
+        tier = pinnedTier;
+        level = "(pinned)";
+        classifierReply = `pinned to ${pinnedTier} after classification started`;
+      } else {
+        level = classifiedLevel;
+        tier = resolveEffortTier(settings, classifiedLevel);
+      }
     }
+
+    if (sessionGeneration !== sessionGenerationAtStart) return false;
 
     const picked = pickForTier(ctx, settings, tier);
     if (!picked) {
+      // Do not leave a previously routed real model active when the current config no longer
+      // contains a resolvable Auto model. Returning to the inert placeholder makes the failure
+      // explicit and prevents the next prompt from accidentally reusing stale runtime state.
+      if (ctx.model?.provider !== AUTO_PROVIDER_ID)
+        await revertToAutoPlaceholder(pi, ctx);
       if (ctx.hasUI) {
+        const hasConfiguredModels = allConfiguredModels(settings).length > 0;
         ctx.ui.notify(
-          "Auto has no configured models yet. Add an `autoRouter` entry to ~/.pi/agent/settings.json.",
+          hasConfiguredModels
+            ? "Auto has configured models, but none are currently available. Check model IDs and provider credentials."
+            : "Auto has no configured models yet. Add an `autoRouter` entry to ~/.pi/agent/settings.json.",
           "warning",
         );
       }
       return false;
     }
-    if (!(await applyRouting(pi, ctx, picked.model, picked.effort))) return false;
+    if (
+      !(await applyRouting(
+        pi,
+        ctx,
+        picked.model,
+        picked.effort,
+        sessionGenerationAtStart,
+      ))
+    )
+      return false;
     // Persisted so `/usage` can show what the classifier actually said - the classify call
     // itself is otherwise a throwaway completion whose result is discarded after parsing, which
     // made a prior misrouting report impossible to actually verify against real evidence.
@@ -563,8 +755,10 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
       level,
       tier: picked.tier,
       effort: picked.effort,
+      mode: pinnedTier ? "pinned" : classificationMode,
       model: picked.model,
     });
+    lastAutoRoute = picked;
     return true;
   }
 
@@ -573,19 +767,36 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
     // and changing the model while an agent is streaming would race its request.
     if (event.streamingBehavior) return;
     preflightPromptRouted = false;
+    firstTurnAgentRoutingPending = false;
+    firstTurnRawPrompt = undefined;
+    runtimeGeneration += 1;
+    pendingRuntimeFailure = undefined;
+    runtimeFallbackTried.clear();
+    lastAutoRoute = undefined;
     // Core checks for threshold compaction before before_agent_start. Route away
     // from Auto's inert placeholder during that preflight so summarization uses
-    // a real model instead of http://127.0.0.1:0. If placeholder restoration
-    // is still in flight, wait for that transition before deciding whether the
-    // current model is safe for core's preflight compaction check.
+    // a real model instead of http://127.0.0.1:0. If an earlier failed turn left
+    // a real model selected, route again rather than reusing that stale model.
     if (!autoActive && ctx.model?.provider !== AUTO_PROVIDER_ID) return;
     if (routingInFlight) await modelTransitionTail;
-    if (ctx.model?.provider !== AUTO_PROVIDER_ID) return;
     if (!autoActive) {
+      if (ctx.model?.provider !== AUTO_PROVIDER_ID) return;
       autoActive = true;
       pinnedTier = tierFromModelId(ctx.model.id);
       pi.appendEntry(AUTO_ACTIVE_ENTRY_TYPE, { enabled: true, pinnedTier });
       publishFooter();
+    }
+    // A truly empty session cannot need threshold compaction. Defer its
+    // adaptive decision until before_agent_start, after skill/template
+    // expansion, so a full classifier agent can inspect matching skills and
+    // resolve referenced issue context. Pinned tiers still route immediately.
+    if (
+      !pinnedTier &&
+      isFirstMeaningfulSessionTurn(routingSessionEntries(ctx))
+    ) {
+      firstTurnAgentRoutingPending = true;
+      firstTurnRawPrompt = event.text;
+      return;
     }
     try {
       if (
@@ -593,7 +804,7 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
           pi,
           ctx,
           event.text,
-          Boolean(event.images?.length),
+          event.images,
         ))
       ) {
         if (ctx.hasUI)
@@ -677,7 +888,20 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("model_select", (event, _ctx) => {
-    if (routingInFlight) return;
+    if (routingInFlight) {
+      const target = modelTransitionTarget;
+      if (
+        target?.provider === event.model.provider &&
+        target.id === event.model.id
+      )
+        return;
+      // An explicit selection that completes during Auto's own transition wins.
+      // The fallback path restores this model if its older setModel finishes last.
+      manualModelOverride = event.model;
+      runtimeGeneration += 1;
+    }
+    activeSessionModel = event.model;
+    modelSelectionGeneration += 1;
     if (event.model.provider === AUTO_PROVIDER_ID) {
       autoActive = true;
       pinnedTier = tierFromModelId(event.model.id);
@@ -696,12 +920,22 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    sessionGeneration += 1;
     currentSessionId = ctx.sessionManager.getSessionId();
-    routingInFlight = false;
+    activeSessionModel = ctx.model;
+    if (!routingInFlight) modelTransitionTarget = undefined;
+    manualModelOverride = undefined;
     compactionLease = false;
     preflightPromptRouted = false;
+    firstTurnAgentRoutingPending = false;
+    firstTurnRawPrompt = undefined;
     postTurnCompactionRoutePending = false;
     postTurnCompactionPreviousRoute = undefined;
+    runtimeGeneration += 1;
+    modelSelectionGeneration += 1;
+    pendingRuntimeFailure = undefined;
+    runtimeFallbackTried.clear();
+    lastAutoRoute = undefined;
     // Reuse the single instance rather than replacing it: a stale instance's pending
     // debounced-save timer would otherwise still fire independently and could overwrite
     // this reload's freshly-loaded state on disk with the old in-memory data.
@@ -784,6 +1018,70 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
   pi.on("agent_settled", async (_event, ctx) => {
     if (!autoActive || compactionLease) return;
     if (!ctx.model || ctx.model.provider === AUTO_PROVIDER_ID) return;
+    const runtimeFailure = pendingRuntimeFailure;
+    if (runtimeFailure) {
+      const generation = runtimeFailure.generation;
+      runtimeFallbackTried.add(modelKey(runtimeFailure.model));
+      const settings = await readAutoRouterSettings();
+      if (
+        generation !== runtimeGeneration ||
+        !autoActive ||
+        !ctx.isIdle() ||
+        ctx.hasPendingMessages()
+      )
+        return;
+      pendingRuntimeFailure = undefined;
+      const tier = lastAutoRoute?.tier ?? pinnedTier ?? "medium";
+      let fallback = pickForTier(ctx, settings, tier, runtimeFallbackTried);
+      while (fallback) {
+        runtimeFallbackTried.add(modelKey(fallback.model));
+        if (await applyRouting(pi, ctx, fallback.model, fallback.effort)) {
+          if (generation !== runtimeGeneration) return;
+          lastAutoRoute = fallback;
+          healthStore.recordClassification({
+            reply: `runtime fallback after ${modelKey(runtimeFailure.model)} failed`,
+            level: "(fallback)",
+            tier: fallback.tier,
+            effort: fallback.effort,
+            mode: "fallback",
+            model: fallback.model,
+          });
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              `Auto: ${modelKey(runtimeFailure.model)} failed; continuing with ${modelKey(fallback.model)}.`,
+              "warning",
+            );
+          }
+          // Custom continuations enter the agent directly (they do not emit
+          // before_agent_start), so the selected fallback handles this run
+          // without being classified as a new user prompt.
+          pi.sendMessage(
+            {
+              customType: "vessup:auto-router:fallback",
+              content:
+                "The previously selected model failed before completing the request. Continue the user's existing request from the conversation context without repeating completed work.",
+              display: false,
+              details: {
+                failedModel: modelKey(runtimeFailure.model),
+                fallbackModel: modelKey(fallback.model),
+                errorMessage: runtimeFailure.errorMessage,
+              },
+            },
+            { triggerTurn: true, deliverAs: "followUp" },
+          );
+          return;
+        }
+        fallback = pickForTier(ctx, settings, tier, runtimeFallbackTried);
+      }
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `Auto: ${modelKey(runtimeFailure.model)} failed and no untried configured fallback model remains.`,
+          "error",
+        );
+      }
+    } else {
+      runtimeFallbackTried.clear();
+    }
     if (postTurnCompactionRoutePending) {
       const restoreRoute = postTurnCompactionPreviousRoute;
       commitPostTurnCompactionRoute();
@@ -815,7 +1113,15 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
   pi.on("session_shutdown", async () => {
     compactionLease = false;
     routingInFlight = false;
+    modelTransitionTarget = undefined;
+    manualModelOverride = undefined;
     preflightPromptRouted = false;
+    firstTurnAgentRoutingPending = false;
+    firstTurnRawPrompt = undefined;
+    runtimeGeneration += 1;
+    pendingRuntimeFailure = undefined;
+    runtimeFallbackTried.clear();
+    lastAutoRoute = undefined;
     commitPostTurnCompactionRoute();
   });
 
@@ -839,7 +1145,34 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
       pi.appendEntry(AUTO_ACTIVE_ENTRY_TYPE, { enabled: true, pinnedTier });
       publishFooter();
     }
-    await routeForPrompt(pi, ctx, event.prompt, Boolean(event.images?.length));
+    const classificationMode =
+      firstTurnAgentRoutingPending ||
+      isFirstMeaningfulSessionTurn(routingSessionEntries(ctx))
+        ? "agent"
+        : "fast";
+    const allowedIssueIds = firstTurnRawPrompt
+      ? linearIssueIds(firstTurnRawPrompt)
+      : [];
+    const requiresIssueContext =
+      classificationMode === "agent" &&
+      firstTurnRawPrompt !== undefined &&
+      allowedIssueIds.length > 0 &&
+      referencesLinearIssue(firstTurnRawPrompt);
+    firstTurnAgentRoutingPending = false;
+    firstTurnRawPrompt = undefined;
+    if (
+      !(await routeForPrompt(
+        pi,
+        ctx,
+        event.prompt,
+        event.images,
+        classificationMode,
+        requiresIssueContext,
+        allowedIssueIds,
+      ))
+    ) {
+      throw new Error("Auto could not route this prompt.");
+    }
   });
 
   // Health/usage tracking isn't limited to turns Auto itself routed: any turn against a model
@@ -884,13 +1217,28 @@ export default async function autoRouter(pi: ExtensionAPI): Promise<void> {
   pi.on("message_end", async (event, ctx) => {
     if (event.message.role !== "assistant") return;
     const message = event.message;
-    if (message.stopReason === "aborted") return; // user-cancelled, not a provider health signal
+    if (assistantTerminalNotice(message)?.kind === "stopped") {
+      pendingRuntimeFailure = undefined;
+      runtimeFallbackTried.clear();
+      return; // user-cancelled, not a provider health signal or fallback trigger
+    }
     const model = await trackedModel(ctx.model);
     if (!model) return;
     if (message.stopReason === "error") {
-      healthStore.recordFailure(modelKey(model), inferFailureStatus(message.errorMessage), undefined);
+      healthStore.recordFailure(
+        modelKey(model),
+        inferFailureStatus(message.errorMessage),
+        undefined,
+      );
+      if (autoActive)
+        pendingRuntimeFailure = {
+          model,
+          errorMessage: message.errorMessage,
+          generation: runtimeGeneration,
+        };
       return;
     }
+    pendingRuntimeFailure = undefined;
     const usage = isRecord(message) ? message.usage : undefined;
     healthStore.recordSuccess(modelKey(model), {
       input: numeric(isRecord(usage) ? usage.input : undefined),
@@ -1040,8 +1388,9 @@ function formatUsagePlainText(
     for (const entry of recent) {
       const effortSuffix =
         entry.effort !== entry.tier ? ` at ${entry.effort} effort` : "";
+      const modePrefix = `${entry.mode ?? "legacy"} `;
       lines.push(
-        `  ${formatRelativeTime(entry.timestamp, now)}: said "${entry.reply}" → ${entry.level}, routed to ${entry.tier}${effortSuffix} (${entry.model.provider}/${entry.model.id})`,
+        `  ${formatRelativeTime(entry.timestamp, now)}: ${modePrefix}said "${entry.reply}" → ${entry.level}, routed to ${entry.tier}${effortSuffix} (${entry.model.provider}/${entry.model.id})`,
       );
     }
   }
@@ -1079,12 +1428,12 @@ function formatUsageMarkdown(
       "### Recent classifications",
       "_What the classifier actually said, so a routing decision that looks wrong can be checked against real evidence instead of guessed at._",
       "",
-      "| When | Said | Level | Tier used | Effort applied | Model |",
-      "|---|---|---|---|---|---|",
+      "| When | Mode | Said | Level | Tier used | Effort applied | Model |",
+      "|---|---|---|---|---|---|---|",
     );
     for (const entry of recent) {
       lines.push(
-        `| ${formatRelativeTime(entry.timestamp, now)} | ${escapeTableCell(entry.reply)} | ${entry.level} | ${entry.tier} | ${entry.effort} | ${entry.model.provider}/${entry.model.id} |`,
+        `| ${formatRelativeTime(entry.timestamp, now)} | ${entry.mode ?? "legacy"} | ${escapeTableCell(entry.reply)} | ${entry.level} | ${entry.tier} | ${entry.effort} | ${entry.model.provider}/${entry.model.id} |`,
       );
     }
   }

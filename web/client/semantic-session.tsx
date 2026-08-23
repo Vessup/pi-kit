@@ -82,11 +82,16 @@ hljs.registerLanguage("yaml", yamlLanguage);
 import { renderTerminalOutput } from "../../terminal-output";
 import { assistantTerminalNotice } from "../assistant-message";
 import {
+  autoTierFromReference,
+  isAutoModelReference,
+  selectedModelReference,
+} from "../model-status";
+import {
   moveWebQueuedMessage,
   type SemanticImage,
+  type WebModelOption,
   type WebQueuedMessage,
   type WebQueueReplacement,
-  type WebModelOption,
   type WebSession,
   type WebSessionOptions,
   type WebSlashCommand,
@@ -111,10 +116,11 @@ import {
   TooltipTrigger,
 } from "./components/ui/tooltip";
 import {
-  autoTierFromReference,
-  isAutoModelReference,
-  selectedModelReference,
-} from "../model-status";
+  followUpSubmissionBlocked,
+  restoreFailedDraft,
+  restoreFailedImages,
+  shouldDefaultToQueueFollowUp,
+} from "./composer-send";
 import { assertClientPromptPayloadFits } from "./image-payload";
 import { cn } from "./lib/utils";
 import {
@@ -131,6 +137,8 @@ export type SemanticEntry = {
   type?: string;
   timestamp?: string;
   message?: Record<string, unknown>;
+  /** Authoritative semantic identities visible when this prompt was submitted. */
+  localHistoryBaselineIdentities?: string[];
 };
 
 export type ActiveTool = {
@@ -175,6 +183,7 @@ type SemanticSessionProps = {
     message: string,
     images: SemanticImage[],
     behavior?: "steer" | "followUp",
+    onDispatched?: () => void,
   ) => Promise<void>;
   onReplaceQueue: (queue: WebQueueReplacement[]) => Promise<void>;
   onSteerQueuedMessage: (itemId: string) => Promise<void>;
@@ -1945,6 +1954,9 @@ export function SemanticSession({
   );
   const [actionError, setActionError] = React.useState<string | null>(null);
   const [sending, setSending] = React.useState(false);
+  const [immediateSendDispatched, setImmediateSendDispatched] =
+    React.useState(false);
+  const [queueingFollowUp, setQueueingFollowUp] = React.useState(false);
   const [aborting, setAborting] = React.useState(false);
   const [draggingAttachments, setDraggingAttachments] = React.useState(false);
   const [editingQueueId, setEditingQueueId] = React.useState<string | null>(
@@ -1974,6 +1986,7 @@ export function SemanticSession({
     }),
   );
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
+  const [effortMenuOpen, setEffortMenuOpen] = React.useState(false);
   const [sendMenuOpen, setSendMenuOpen] = React.useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = React.useState<
     string | null
@@ -1995,6 +2008,7 @@ export function SemanticSession({
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const slashMenuRef = React.useRef<HTMLDivElement | null>(null);
   const modelButtonRef = React.useRef<HTMLButtonElement | null>(null);
+  const effortButtonRef = React.useRef<HTMLButtonElement | null>(null);
   const sendMenuButtonRef = React.useRef<HTMLButtonElement | null>(null);
   const draftBeforeQueueEditRef = React.useRef<{
     draft: string;
@@ -2608,6 +2622,8 @@ export function SemanticSession({
   };
 
   const selectModel = async (provider: string, modelId: string) => {
+    setModelMenuOpen(false);
+    setEffortMenuOpen(false);
     setControlBusy(true);
     try {
       await onSelectModel(provider, modelId);
@@ -2623,6 +2639,8 @@ export function SemanticSession({
   };
 
   const selectEffort = async (level: string) => {
+    setEffortMenuOpen(false);
+    setModelMenuOpen(false);
     setControlBusy(true);
     try {
       await onSelectThinkingLevel(level);
@@ -2760,6 +2778,21 @@ export function SemanticSession({
     Boolean(session && hasActiveSessionWork(session)) &&
     !draft.trim() &&
     images.length === 0;
+  const queueFollowUpByDefault =
+    !editingQueueId &&
+    shouldDefaultToQueueFollowUp(
+      session,
+      sending,
+      immediateSendDispatched,
+    );
+  const followUpBlocked = followUpSubmissionBlocked(
+    sending,
+    immediateSendDispatched,
+    queueingFollowUp,
+  );
+  React.useEffect(() => {
+    if (queueFollowUpByDefault) setSendMenuOpen(false);
+  }, [queueFollowUpByDefault]);
 
   const requestAbort = async () => {
     if (!session || aborting) return;
@@ -2778,7 +2811,10 @@ export function SemanticSession({
     messageOverride?: string,
   ) => {
     const message = (messageOverride ?? draft).trim();
-    if ((!message && images.length === 0) || sending || !session) return;
+    if (!session || controlBusy || (!message && images.length === 0)) return;
+    const queuesFollowUp =
+      behavior === "followUp" && session.status === "working";
+    if (queuesFollowUp ? followUpBlocked : sending || queueingFollowUp) return;
     try {
       assertClientPromptPayloadFits({
         type: "client.prompt",
@@ -2792,7 +2828,11 @@ export function SemanticSession({
       reportActionError(cause);
       return;
     }
-    setSending(true);
+    if (queuesFollowUp) setQueueingFollowUp(true);
+    else {
+      setImmediateSendDispatched(false);
+      setSending(true);
+    }
     try {
       if (editingQueueId) {
         await onReplaceQueue(
@@ -2802,8 +2842,6 @@ export function SemanticSession({
         );
         finishQueueEditing();
       } else {
-        const queuesFollowUp =
-          behavior === "followUp" && session.status === "working";
         if (!queuesFollowUp) {
           // Sending is an explicit navigation intent: reveal the local bubble
           // immediately even if passive transcript updates were left unpinned.
@@ -2826,12 +2864,15 @@ export function SemanticSession({
         setDraft("");
         setImages([]);
         try {
-          await onSend(message, submittedImages, behavior);
+          await onSend(message, submittedImages, behavior, () => {
+            setImmediateSendDispatched(true);
+          });
         } catch (cause) {
-          setDraft((current) => current || message);
-          setImages((current) =>
-            current.length > 0 ? current : submittedImages,
-          );
+          // Immediate and queued submissions may overlap. Restore each failed
+          // payload alongside any other failed or newly typed draft instead of
+          // letting whichever rejection arrives first hide the other one.
+          setDraft((current) => restoreFailedDraft(current, message));
+          setImages((current) => restoreFailedImages(current, submittedImages));
           throw cause;
         }
       }
@@ -2839,7 +2880,11 @@ export function SemanticSession({
     } catch (cause) {
       reportActionError(cause);
     } finally {
-      setSending(false);
+      if (queuesFollowUp) setQueueingFollowUp(false);
+      else {
+        setSending(false);
+        setImmediateSendDispatched(false);
+      }
     }
   };
 
@@ -3070,7 +3115,7 @@ export function SemanticSession({
         <div ref={scrollSpacerRef} aria-hidden="true" className="shrink-0" />
       </div>
       {showScrollToBottom && (
-        <div className="relative z-30 h-0">
+        <div className="relative z-10 h-0">
           <button
             type="button"
             className="semantic-scroll-bottom"
@@ -3376,7 +3421,7 @@ export function SemanticSession({
                     event.preventDefault();
                     setSlashMenuDismissed(true);
                     void submit(
-                      event.altKey
+                      event.altKey || queueFollowUpByDefault
                         ? "followUp"
                         : session?.status === "working"
                           ? "steer"
@@ -3389,7 +3434,7 @@ export function SemanticSession({
                 if (event.key !== "Enter" || event.shiftKey) return;
                 event.preventDefault();
                 void submit(
-                  event.altKey
+                  event.altKey || queueFollowUpByDefault
                     ? "followUp"
                     : session?.status === "working"
                       ? "steer"
@@ -3411,9 +3456,11 @@ export function SemanticSession({
               placeholder={
                 editingQueueId
                   ? "Edit queued follow-up…"
-                  : session?.status === "working"
-                    ? "Steer Pi… (Option+Enter queues a follow-up)"
-                    : "Message Pi…"
+                  : queueFollowUpByDefault
+                    ? "Queue a follow-up…"
+                    : session?.status === "working"
+                      ? "Steer Pi… (Option+Enter queues a follow-up)"
+                      : "Message Pi…"
               }
               disabled={!session || !connected}
             />
@@ -3453,19 +3500,13 @@ export function SemanticSession({
                   disabled={controlBusy || !connected}
                   title={`Selected ${modelLabel}${effortLabel ? ` ${effortLabel}` : ""}`}
                   onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => setModelMenuOpen((open) => !open)}
+                  onClick={() => {
+                    setEffortMenuOpen(false);
+                    setModelMenuOpen((open) => !open);
+                  }}
                 >
                   <span className="semantic-model-selection">{modelLabel}</span>
-                  {autoSelected ? (
-                    <span>{effortLabel}</span>
-                  ) : (
-                    effortLabel && (
-                      <>
-                        <span className="text-zinc-600">·</span>
-                        <span>{effortLabel}</span>
-                      </>
-                    )
-                  )}
+                  {autoSelected && <span>{effortLabel}</span>}
                   <ChevronDown className="h-3.5 w-3.5" />
                 </Button>
                 {turnModelSummary && (
@@ -3508,34 +3549,54 @@ export function SemanticSession({
                           );
                         })}
                     </section>
-                    {!autoSelected && availableEfforts.length > 0 && (
-                      <section className="semantic-model-menu-section semantic-model-menu-effort">
-                        <div className="semantic-composer-menu-label">
-                          Effort
-                        </div>
-                        <div className="semantic-effort-grid">
-                          {availableEfforts.map((level) => (
-                            <button
-                              key={level}
-                              type="button"
-                              disabled={controlBusy || !connected}
-                              onClick={() => void selectEffort(level)}
-                            >
-                              <span>
-                                <strong>{level}</strong>
-                              </span>
-                              {rawThinkingLevel === level && (
-                                <Check className="h-4 w-4 text-sky-300" />
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </section>
-                    )}
                   </div>
                 </AnchoredPopover>
+                {!autoSelected && availableEfforts.length > 0 && (
+                  <>
+                    <Button
+                      ref={effortButtonRef}
+                      className="semantic-composer-control h-9 max-w-28 px-2"
+                      variant="ghost"
+                      size="sm"
+                      disabled={controlBusy || !connected}
+                      title={`Thinking effort: ${effortLabel || "off"}`}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        setModelMenuOpen(false);
+                        setEffortMenuOpen((open) => !open);
+                      }}
+                    >
+                      <span>{effortLabel || "off"}</span>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </Button>
+                    <AnchoredPopover
+                      open={effortMenuOpen}
+                      onOpenChange={setEffortMenuOpen}
+                      anchorRef={effortButtonRef}
+                      align="start"
+                      className="semantic-composer-menu w-40"
+                    >
+                      <div className="semantic-composer-menu-label">Effort</div>
+                      {availableEfforts.map((level) => (
+                        <button
+                          key={level}
+                          type="button"
+                          disabled={controlBusy || !connected}
+                          onClick={() => void selectEffort(level)}
+                        >
+                          <span>
+                            <strong>{level}</strong>
+                          </span>
+                          {rawThinkingLevel === level && (
+                            <Check className="h-4 w-4 text-sky-300" />
+                          )}
+                        </button>
+                      ))}
+                    </AnchoredPopover>
+                  </>
+                )}
               </div>
-              <div className="ml-auto flex min-w-0 items-center gap-2">
+              <div className="ml-auto flex min-w-0 items-center gap-4">
                 <div className="semantic-composer-metrics">
                   <ComposerTokenInfo session={session} />
                   <ContextProgressCircle
@@ -3559,6 +3620,7 @@ export function SemanticSession({
                       "h-9 w-9 rounded-xl",
                       !editingQueueId &&
                         session?.status === "working" &&
+                        !queueFollowUpByDefault &&
                         "rounded-r-none",
                     )}
                     title={
@@ -3568,13 +3630,18 @@ export function SemanticSession({
                           ? aborting
                             ? "Stopping"
                             : "Stop"
-                          : "Send"
+                          : queueFollowUpByDefault
+                            ? "Queue follow-up"
+                            : "Send"
                     }
                     size="icon"
                     disabled={
                       stopAction
                         ? aborting || !session
-                        : sending ||
+                        : controlBusy ||
+                          (queueFollowUpByDefault
+                            ? queueingFollowUp
+                            : sending || queueingFollowUp) ||
                           !connected ||
                           (!editingQueueId &&
                             session?.status !== "working" &&
@@ -3587,9 +3654,11 @@ export function SemanticSession({
                         void submit(
                           editingQueueId
                             ? undefined
-                            : session?.status === "working"
-                              ? "steer"
-                              : undefined,
+                            : queueFollowUpByDefault
+                              ? "followUp"
+                              : session?.status === "working"
+                                ? "steer"
+                                : undefined,
                         );
                     }}
                   >
@@ -3599,19 +3668,21 @@ export function SemanticSession({
                       <Send className="h-4 w-4" />
                     )}
                   </Button>
-                  {!editingQueueId && session?.status === "working" && (
-                    <Button
-                      ref={sendMenuButtonRef}
-                      className="h-9 w-7 rounded-l-none rounded-r-xl border-l border-zinc-300/25 p-0"
-                      title="Send options"
-                      size="icon"
-                      disabled={sending || !connected}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => setSendMenuOpen((open) => !open)}
-                    >
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
+                  {!editingQueueId &&
+                    session?.status === "working" &&
+                    !queueFollowUpByDefault && (
+                      <Button
+                        ref={sendMenuButtonRef}
+                        className="h-9 w-7 rounded-l-none rounded-r-xl border-l border-zinc-300/25 p-0"
+                        title="Send options"
+                        size="icon"
+                        disabled={controlBusy || followUpBlocked || !connected}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => setSendMenuOpen((open) => !open)}
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                 </div>
                 <AnchoredPopover
                   open={sendMenuOpen}
@@ -3621,7 +3692,11 @@ export function SemanticSession({
                 >
                   <button
                     type="button"
-                    disabled={!draft.trim() && images.length === 0}
+                    disabled={
+                      controlBusy ||
+                      followUpBlocked ||
+                      (!draft.trim() && images.length === 0)
+                    }
                     onClick={() => {
                       setSendMenuOpen(false);
                       void submit("followUp");
