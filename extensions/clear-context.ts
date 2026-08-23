@@ -1,11 +1,15 @@
 import {
   type ContextEvent,
   type ExtensionAPI,
+  estimateTokens,
+  findCutPoint,
+  generateSummaryWithUsage,
   type SessionEntry,
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
+import { WEB_CLEAR_CONTEXT_ENTRY } from "../web/clear-command.js";
 
-export const CLEAR_CONTEXT_ENTRY = "vessup:clear-context";
+export const CLEAR_CONTEXT_ENTRY = WEB_CLEAR_CONTEXT_ENTRY;
 export const CLEAR_CONTEXT_MATERIALIZED_ENTRY =
   "vessup:clear-context-materialized";
 export const CLEAR_CONTEXT_COMPLETE_MESSAGE = "Context cleared.";
@@ -42,6 +46,50 @@ export function contextAfterLatestClear(
     .flatMap((entry) => sessionEntryToContextMessages(entry));
 }
 
+function preparePostClearCompaction(
+  entries: SessionEntry[],
+  settings: { keepRecentTokens: number; reserveTokens: number },
+):
+  | {
+      firstKeptEntryId: string;
+      messagesToSummarize: ContextEvent["messages"];
+      turnPrefixMessages: ContextEvent["messages"];
+      tokensBefore: number;
+      settings: typeof settings;
+    }
+  | undefined {
+  const cutPoint = findCutPoint(
+    entries,
+    0,
+    entries.length,
+    settings.keepRecentTokens,
+  );
+  const firstKeptEntry = entries[cutPoint.firstKeptEntryIndex];
+  if (!firstKeptEntry?.id) return undefined;
+  const historyEnd = cutPoint.isSplitTurn
+    ? cutPoint.turnStartIndex
+    : cutPoint.firstKeptEntryIndex;
+  const messagesToSummarize = entries
+    .slice(0, historyEnd)
+    .flatMap((entry) => sessionEntryToContextMessages(entry));
+  const turnPrefixMessages = cutPoint.isSplitTurn
+    ? entries
+        .slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+        .flatMap((entry) => sessionEntryToContextMessages(entry))
+    : [];
+  if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0)
+    return undefined;
+  return {
+    firstKeptEntryId: firstKeptEntry.id,
+    messagesToSummarize,
+    turnPrefixMessages,
+    tokensBefore: entries
+      .flatMap((entry) => sessionEntryToContextMessages(entry))
+      .reduce((total, message) => total + estimateTokens(message), 0),
+    settings,
+  };
+}
+
 export default function clearContextExtension(pi: ExtensionAPI): void {
   pi.registerCommand("clear", {
     description: "Clear conversation context while keeping the transcript",
@@ -64,16 +112,60 @@ export default function clearContextExtension(pi: ExtensionAPI): void {
   });
 
   // Pi prepares compaction from the raw branch rather than the context hook's
-  // filtered messages. Materialize an active clear as an empty compaction whose
-  // retained tail starts at the boundary, so pre-clear text is never summarized.
-  pi.on("session_before_compact", (event) => {
+  // filtered messages. Rebuild preparation from the post-clear branch so neither
+  // automatic nor explicit compaction can summarize pre-clear text.
+  pi.on("session_before_compact", async (event, ctx) => {
     const clear = latestActiveClear(event.branchEntries);
     if (!clear) return undefined;
+
+    const clearIndex = event.branchEntries.indexOf(clear);
+    const postClearEntries = event.branchEntries
+      .slice(clearIndex)
+      .map((entry, index) =>
+        index === 0 ? { ...entry, parentId: null } : entry,
+      );
+    const preparation = preparePostClearCompaction(
+      postClearEntries,
+      event.preparation.settings,
+    );
+    if (!preparation) {
+      return {
+        compaction: {
+          summary: "",
+          firstKeptEntryId: clear.id,
+          tokensBefore: event.preparation.tokensBefore,
+          details: { [CLEAR_COMPACTION_DETAIL]: true },
+        },
+      };
+    }
+
+    const model = ctx.model;
+    if (!model) return { cancel: true };
+    const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+    if (!auth.ok) throw new Error(auth.error);
+    const response = await generateSummaryWithUsage(
+      [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+      model,
+      preparation.settings.reserveTokens,
+      auth.apiKey,
+      auth.headers
+        ? Object.fromEntries(
+            Object.entries(auth.headers).flatMap(([key, value]) =>
+              typeof value === "string" ? [[key, value]] : [],
+            ),
+          )
+        : undefined,
+      event.signal,
+      event.customInstructions,
+      undefined,
+      ctx.thinkingLevel,
+    );
     return {
       compaction: {
-        summary: "",
-        firstKeptEntryId: clear.id,
-        tokensBefore: event.preparation.tokensBefore,
+        summary: response.text,
+        firstKeptEntryId: preparation.firstKeptEntryId,
+        tokensBefore: preparation.tokensBefore,
+        usage: response.usage,
         details: { [CLEAR_COMPACTION_DETAIL]: true },
       },
     };

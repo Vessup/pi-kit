@@ -703,10 +703,11 @@ export function createCommandRouter(options: {
           return undefined;
         case "compact":
           return await record.managed.compact(command.customInstructions);
-        case "clear":
-          await record.managed.prompt("/clear");
+        case "clear": {
+          const result = await record.managed.clear();
           await refreshManagedSession(record);
-          return { cleared: true };
+          return result;
+        }
         case "extension_ui_response":
           return await record.managed.respondToExtensionUi(command);
       }

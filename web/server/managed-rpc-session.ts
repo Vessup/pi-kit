@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import {
-  buildContextEntries,
-  type SessionEntry,
-} from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { WEB_CLEAR_CONTEXT_ENTRY } from "../clear-command.js";
 import { WEB_COMPACT_EXTENSION_COMMAND } from "../compact-command.js";
 import { boundedWebHistory, messagesToWebHistory } from "../history.js";
 import type { RpcSessionCommand } from "../protocol.js";
@@ -63,13 +61,36 @@ export class CommandDeliveryUncertainError extends Error {
 }
 
 export function isUncertainRpcDeliveryCommand(command: string): boolean {
-  return command === "prompt" || command === "compact";
+  return command === "prompt" || command === "compact" || command === "clear";
 }
 
 export function rpcDeliveryError(command: string, message: string): Error {
   return isUncertainRpcDeliveryCommand(command)
     ? new CommandDeliveryUncertainError(message)
     : new Error(message);
+}
+
+function isUnsupportedGetEntriesError(error: unknown): boolean {
+  return (
+    error instanceof CommandRejectedError &&
+    error.message.includes("Unknown command: get_entries")
+  );
+}
+
+function activeBranchEntries(
+  entries: readonly SessionEntry[],
+  leafId: string | null,
+): SessionEntry[] {
+  if (leafId === null) return [];
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  let current = (leafId ? byId.get(leafId) : undefined) ?? entries.at(-1);
+  const branch: SessionEntry[] = [];
+  while (current) {
+    branch.push(current);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  branch.reverse();
+  return branch;
 }
 
 let cachedRpcCommand: string[] | undefined;
@@ -141,6 +162,7 @@ export class ManagedRpcSession {
   private reloadInFlight: Promise<void> | undefined;
   private webHistoryEntries: SessionEntry[] = [];
   private webHistoryCursor: string | undefined;
+  private webHistorySupportsEntries: boolean | undefined;
   private readonly lineWriter = new SerializedWriter<string>((line) =>
     this.writeLineNow(line),
   );
@@ -604,36 +626,45 @@ export class ManagedRpcSession {
 
   /** Prefer branch-aware raw entries so context filters such as /clear never erase transcript history. */
   async getWebHistory(): Promise<unknown[]> {
-    try {
-      let snapshot: { entries: unknown[]; leafId: string | null };
-      try {
-        snapshot = await this.getEntries(this.webHistoryCursor);
-      } catch (error) {
-        if (!this.webHistoryCursor) throw error;
-        snapshot = await this.getEntries();
-        this.webHistoryEntries = [];
-      }
-
-      let entries = [
-        ...this.webHistoryEntries,
-        ...(snapshot.entries as SessionEntry[]),
-      ];
-      if (
-        snapshot.leafId &&
-        !entries.some((entry) => entry.id === snapshot.leafId)
-      ) {
-        snapshot = await this.getEntries();
-        entries = snapshot.entries as SessionEntry[];
-      }
-      const branch = buildContextEntries(entries, snapshot.leafId);
-      this.webHistoryEntries = branch;
-      const last = snapshot.entries.at(-1) as { id?: unknown } | undefined;
-      if (typeof last?.id === "string") this.webHistoryCursor = last.id;
-      return boundedWebHistory(branch);
-    } catch {
-      // Older Pi RPC runtimes may not expose get_entries.
+    if (this.webHistorySupportsEntries === false)
       return messagesToWebHistory((await this.getMessages()).messages);
+
+    let snapshot: { entries: unknown[]; leafId: string | null };
+    try {
+      snapshot = await this.getEntries(this.webHistoryCursor);
+    } catch (error) {
+      if (isUnsupportedGetEntriesError(error)) {
+        this.webHistorySupportsEntries = false;
+        return messagesToWebHistory((await this.getMessages()).messages);
+      }
+      if (!this.webHistoryCursor) throw error;
+      this.resetWebHistory();
+      snapshot = await this.getEntries();
     }
+    if (!Array.isArray(snapshot.entries))
+      throw new Error("Pi returned an invalid get_entries response");
+    this.webHistorySupportsEntries = true;
+    const entries = [
+      ...this.webHistoryEntries,
+      ...(snapshot.entries as SessionEntry[]),
+    ];
+    if (
+      snapshot.leafId &&
+      !entries.some((entry) => entry.id === snapshot.leafId)
+    ) {
+      const full = await this.getEntries();
+      if (!Array.isArray(full.entries))
+        throw new Error("Pi returned an invalid get_entries response");
+      snapshot = full;
+      this.webHistoryEntries = full.entries as SessionEntry[];
+    } else {
+      this.webHistoryEntries = entries;
+    }
+    const last = snapshot.entries.at(-1) as { id?: unknown } | undefined;
+    if (typeof last?.id === "string") this.webHistoryCursor = last.id;
+    return boundedWebHistory(
+      activeBranchEntries(this.webHistoryEntries, snapshot.leafId),
+    );
   }
 
   async getSessionStats(): Promise<Record<string, unknown>> {
@@ -749,6 +780,46 @@ export class ManagedRpcSession {
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<void> {
     await this.send({ type: "prompt", message, images, streamingBehavior });
+  }
+
+  async clear(): Promise<{ cleared: true }> {
+    const commands = await this.getCommands();
+    if (!commands.commands.some((command) => command.name === "clear"))
+      throw new Error("Pi clear context support is unavailable");
+    const before = await this.getEntries();
+    const knownEntryIds = new Set(
+      before.entries.flatMap((entry) =>
+        typeof entry === "object" && entry !== null && "id" in entry
+          ? [String((entry as { id: unknown }).id)]
+          : [],
+      ),
+    );
+    await this.send(
+      { type: "prompt", message: "/clear" },
+      LONG_RUNNING_COMMAND_TIMEOUT_MS,
+    );
+    const deadline = Date.now() + LONG_RUNNING_COMMAND_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const snapshot = await this.getEntries();
+      const marker = snapshot.entries.find(
+        (entry) =>
+          typeof entry === "object" &&
+          entry !== null &&
+          (entry as { type?: unknown }).type === "custom" &&
+          (entry as { customType?: unknown }).customType ===
+            WEB_CLEAR_CONTEXT_ENTRY &&
+          typeof (entry as { id?: unknown }).id === "string" &&
+          !knownEntryIds.has((entry as { id: string }).id),
+      );
+      if (marker) {
+        this.resetWebHistory();
+        return { cleared: true };
+      }
+      await Bun.sleep(25);
+    }
+    throw new CommandDeliveryUncertainError(
+      "Timed out waiting for /clear to append its context boundary",
+    );
   }
 
   async worktree(message: string): Promise<void> {

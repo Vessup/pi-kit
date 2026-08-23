@@ -91,18 +91,30 @@ export function compactionSummaryHistoryEntry(
   };
 }
 
+function isClearBoundaryCompaction(entry: unknown): boolean {
+  return (
+    isRecord(entry) &&
+    entry.type === "compaction" &&
+    isRecord(entry.details) &&
+    entry.details.clearContextBoundary === true
+  );
+}
+
 export function boundedWebHistory(
   entries: readonly unknown[],
   options: { maxBytes?: number; maxEntries?: number } = {},
 ): unknown[] {
   const maxBytes = options.maxBytes ?? WEB_HISTORY_MAX_BYTES;
   const maxEntries = options.maxEntries ?? WEB_HISTORY_MAX_ENTRIES;
+  const preserveTranscript = entries.some(isClearBoundaryCompaction);
   let source = entries;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (isRecord(entry) && entry.type === "compaction") {
-      source = [entry, ...entries.slice(index + 1)];
-      break;
+  if (!preserveTranscript) {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (isRecord(entry) && entry.type === "compaction") {
+        source = [entry, ...entries.slice(index + 1)];
+        break;
+      }
     }
   }
   const visible = source.flatMap((entry, index) => {

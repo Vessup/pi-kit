@@ -14,7 +14,7 @@ import { PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { agentEndTerminalNotice } from "../assistant-message";
-import { includeWebClearCommand, isWebClearCommand } from "../clear-command";
+import { isWebClearCommand } from "../clear-command";
 import {
   includeWebCompactCommand,
   parseWebCompactCommand,
@@ -919,12 +919,10 @@ export function App() {
             ? options.thinkingLevels
             : [],
           commands: includeWebCompactCommand(
-            includeWebClearCommand(
-              includeWebReloadCommand(
-                Array.isArray(options.commands)
-                  ? options.commands
-                  : current.commands,
-              ),
+            includeWebReloadCommand(
+              Array.isArray(options.commands)
+                ? options.commands
+                : current.commands,
             ),
           ),
         }));
@@ -957,10 +955,8 @@ export function App() {
         setSessionOptions((current) => ({
           ...current,
           commands: includeWebCompactCommand(
-            includeWebClearCommand(
-              includeWebReloadCommand(
-                Array.isArray(response?.commands) ? response.commands : [],
-              ),
+            includeWebReloadCommand(
+              Array.isArray(response?.commands) ? response.commands : [],
             ),
           ),
         }));
@@ -972,7 +968,7 @@ export function App() {
           setSessionOptions((current) => ({
             ...current,
             commands: includeWebCompactCommand(
-              includeWebClearCommand(includeWebReloadCommand(current.commands)),
+              includeWebReloadCommand(current.commands),
             ),
           }));
         }

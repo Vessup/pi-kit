@@ -141,7 +141,8 @@ export class SlashCommandService {
           (includeExtensions ||
             command.source === "prompt" ||
             command.source === "skill" ||
-            command.name === "worktree"),
+            command.name === "worktree" ||
+            command.name === "clear"),
       )
       .map((command) => ({
         name: command.name,

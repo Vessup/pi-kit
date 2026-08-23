@@ -2,10 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  includeWebClearCommand,
-  isWebClearCommand,
-} from "../web/clear-command.ts";
+import { isWebClearCommand } from "../web/clear-command.ts";
 import {
   includeWebCompactCommand,
   parseWebCompactCommand,
@@ -103,28 +100,25 @@ test("web compact routing accepts optional instructions without matching prose",
   expect(parseWebCompactCommand("/compacted")).toBeUndefined();
 });
 
-test("the web slash menu exposes control commands across stale native metadata", () => {
+test("the web slash menu does not invent clear on stale native metadata", () => {
   const commands = includeWebCompactCommand(
-    includeWebClearCommand(
-      includeWebReloadCommand([
-        {
-          name: "web-reload",
-          description: "internal",
-          source: "extension",
-          location: "temporary",
-        },
-        {
-          name: "address-pr",
-          description: "Address a PR",
-          source: "prompt",
-          location: "user",
-        },
-      ]),
-    ),
+    includeWebReloadCommand([
+      {
+        name: "web-reload",
+        description: "internal",
+        source: "extension",
+        location: "temporary",
+      },
+      {
+        name: "address-pr",
+        description: "Address a PR",
+        source: "prompt",
+        location: "user",
+      },
+    ]),
   );
   expect(commands.map((command) => command.name)).toEqual([
     "compact",
-    "clear",
     "reload",
     "address-pr",
   ]);
@@ -138,11 +132,7 @@ test("the web slash menu exposes control commands across stale native metadata",
       (command) => command.name === "compact",
     ),
   ).toHaveLength(1);
-  expect(
-    includeWebClearCommand(commands).filter(
-      (command) => command.name === "clear",
-    ),
-  ).toHaveLength(1);
+  expect(commands.some((command) => command.name === "clear")).toBe(false);
 });
 
 test("web skill commands stay intact with their arguments", async () => {

@@ -38,7 +38,7 @@ test("clear context retains only messages after the latest durable boundary", ()
   expect(contextAfterLatestClear(entries.slice(0, 2))).toEqual([]);
 });
 
-test("a clear boundary is materialized without summarizing cleared context", () => {
+test("a clear boundary is materialized without summarizing cleared context", async () => {
   const handlers = new Map<string, (event: never) => unknown>();
   const appended: string[] = [];
   clearContextExtension({
@@ -54,13 +54,16 @@ test("a clear boundary is materialized without summarizing cleared context", () 
     id: "clear-id",
     customType: CLEAR_CONTEXT_ENTRY,
   });
-  const compaction = handlers.get("session_before_compact")?.({
+  const compaction = (await handlers.get("session_before_compact")?.({
     branchEntries: [
       entry({ type: "message", message: { role: "user" } }),
       clear,
     ],
-    preparation: { tokensBefore: 123 },
-  } as never) as {
+    preparation: {
+      tokensBefore: 123,
+      settings: { keepRecentTokens: 20_000, reserveTokens: 16_384 },
+    },
+  } as never)) as {
     compaction?: {
       summary?: string;
       firstKeptEntryId?: string;

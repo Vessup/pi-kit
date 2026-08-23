@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { boundedWebHistory, messagesToWebHistory } from "../web/history.ts";
-import { ManagedRpcSession } from "../web/server/managed-rpc-session.ts";
+import {
+  CommandRejectedError,
+  ManagedRpcSession,
+} from "../web/server/managed-rpc-session.ts";
 
 function message(id: string, text: string) {
   return {
@@ -31,6 +34,23 @@ test("web history drops entries before the latest compaction boundary", () => {
   });
   expect(JSON.stringify(history)).toContain("summary");
   expect(JSON.stringify(history)).not.toContain("old transcript");
+  expect(JSON.stringify(history)).toContain("new transcript");
+});
+
+test("web history keeps the transcript across a clear-boundary compaction", () => {
+  const history = boundedWebHistory([
+    message("old", "old transcript"),
+    {
+      type: "compaction",
+      id: "compact",
+      summary: "post-clear summary",
+      details: { clearContextBoundary: true },
+    },
+    message("new", "new transcript"),
+  ]);
+
+  expect(JSON.stringify(history)).toContain("old transcript");
+  expect(JSON.stringify(history)).toContain("post-clear summary");
   expect(JSON.stringify(history)).toContain("new transcript");
 });
 
@@ -104,6 +124,54 @@ test("managed web history follows the active branch and fetches later entries in
   );
   expect(JSON.stringify(await session.getWebHistory())).toContain("continued");
   expect(calls).toEqual([undefined, "active"]);
+});
+
+test("managed clear waits for a newly appended context boundary", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  let entriesCall = 0;
+  session.getCommands = async () => ({
+    commands: [{ name: "clear" }],
+  });
+  session.getEntries = async () => {
+    entriesCall += 1;
+    return {
+      entries:
+        entriesCall === 1
+          ? [{ id: "before", type: "message" }]
+          : [
+              { id: "before", type: "message" },
+              {
+                id: "clear",
+                type: "custom",
+                customType: "vessup:clear-context",
+              },
+            ],
+      leafId: "clear",
+    };
+  };
+  session.send = async () => undefined;
+
+  await expect(session.clear()).resolves.toEqual({ cleared: true });
+  expect(entriesCall).toBe(2);
+});
+
+test("managed history falls back only for an unsupported entries command", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  session.getEntries = async () => {
+    throw new CommandRejectedError("Unknown command: get_entries");
+  };
+  session.getMessages = async () => ({
+    messages: [{ role: "user", content: "fallback" }],
+  });
+  expect(JSON.stringify(await session.getWebHistory())).toContain("fallback");
 });
 
 test("web history reserves space for the compaction summary", () => {

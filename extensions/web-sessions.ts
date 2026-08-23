@@ -10,7 +10,6 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { agentEndTerminalNotice } from "../web/assistant-message.js";
-import { WEB_CLEAR_COMMAND } from "../web/clear-command.js";
 import {
   WEB_COMPACT_COMMAND,
   WEB_COMPACT_EXTENSION_COMMAND,
@@ -169,14 +168,6 @@ function bridgeCommandList(pi: ExtensionAPI) {
       name: WEB_COMPACT_COMMAND.name,
       description: WEB_COMPACT_COMMAND.description,
       source: "extension",
-      location: "temporary",
-    });
-  }
-  if (!commands.some((command) => command.name === "clear")) {
-    commands.unshift({
-      name: WEB_CLEAR_COMMAND.name,
-      description: WEB_CLEAR_COMMAND.description,
-      source: WEB_CLEAR_COMMAND.source,
       location: "temporary",
     });
   }
@@ -1095,6 +1086,8 @@ async function executeAgentCommand(
         pi.sendUserMessage(`/web-reload ${requestId}`);
         return;
       case "clear":
+        if (!pi.getCommands().some((command) => command.name === "clear"))
+          throw new Error("Pi clear context support is unavailable");
         if (!state.ctx.isIdle())
           throw new Error("Wait for Pi to become idle before clearing context");
         clearSessionContext(pi);
