@@ -333,8 +333,15 @@ export function createCommandRouter(options: {
         record.managedIdentityOperation = undefined;
       }
     }
-    if (command.type !== "prompt")
-      return await routeCommandCore(record, command);
+    if (command.type !== "prompt") {
+      if (command.type === "abort") record.abortRequested = true;
+      try {
+        return await routeCommandCore(record, command);
+      } catch (error) {
+        if (command.type === "abort") record.abortRequested = false;
+        throw error;
+      }
+    }
 
     const shouldMarkWorking =
       record.status !== "working" || record.agentRunning !== true;

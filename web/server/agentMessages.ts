@@ -118,7 +118,7 @@ export function createAgentMessages(options: {
   async function handleAgentMessage(
     socket: Bun.ServerWebSocket<AgentSocketData>,
     message: AgentToServerMessage,
-    ): Promise<void> {
+  ): Promise<void> {
     // Trust the /ws/agent upgrade (local-only and rejected when forwarded by
     // Tailscale Serve) plus per-session socket ownership. agent.hello is the
     // session-binding handshake: only mark the socket authenticated after the
@@ -237,6 +237,7 @@ export function createAgentMessages(options: {
         event.event.type === "agent_start" ||
         event.event.type === "turn_start"
       ) {
+        record.abortRequested = false;
         record.agentStartGeneration = (record.agentStartGeneration ?? 0) + 1;
         markAgentActivity(record);
         cancelQueueSettleFallback(record);
@@ -247,9 +248,10 @@ export function createAgentMessages(options: {
       if (event.event.type === "agent_end" && !record.compaction) {
         markAgentSettling(record);
         record.status =
-          agentEndTerminalNotice(event.event)?.kind === "error"
-            ? "error"
-            : "idle";
+          record.abortRequested ||
+          agentEndTerminalNotice(event.event)?.kind !== "error"
+            ? "idle"
+            : "error";
         record.agentRunning = false;
         scheduleQueueSettleFallback(record);
         lifecycleChanged = true;
@@ -291,8 +293,10 @@ export function createAgentMessages(options: {
         // Pi emits agent_settled only when no retry, compaction, or internal
         // follow-up remains. It is authoritative even when an interrupted
         // overflow compaction last advertised willRetry=true.
-        if (record.status !== "error") record.status = "idle";
+        if (record.abortRequested || record.status !== "error")
+          record.status = "idle";
         record.agentRunning = false;
+        record.abortRequested = false;
         void flushWebQueue(record);
       }
       const subagentsChanged = updateSubagentsFromToolEvent(
@@ -313,10 +317,7 @@ export function createAgentMessages(options: {
             : undefined;
         sessionMetadataChanged = true;
       }
-      if (
-        event.event.type === "message_end" &&
-        isRecord(event.event.message)
-      ) {
+      if (event.event.type === "message_end" && isRecord(event.event.message)) {
         appendRecordHistory(record, {
           type: "message",
           id: randomUUID(),
@@ -341,10 +342,7 @@ export function createAgentMessages(options: {
           if (preview) record.preview = preview.slice(0, 180);
           else if (terminalNotice)
             record.preview =
-              `${terminalNotice.title}: ${terminalNotice.detail}`.slice(
-                0,
-                180,
-              );
+              `${terminalNotice.title}: ${terminalNotice.detail}`.slice(0, 180);
         }
         sessionMetadataChanged = true;
       }

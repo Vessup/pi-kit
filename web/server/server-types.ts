@@ -66,6 +66,8 @@ export type SessionRecord = {
   historyBytes?: number;
   active: boolean;
   agentRunning?: boolean;
+  /** A browser Stop explicitly cancels the current run, even if Pi reports an error-shaped abort. */
+  abortRequested?: boolean;
   /** Internal generation used to ignore stale get_state responses from prior turns. */
   modelTurnGeneration?: number;
   /** True while an Auto selection is being resolved for the current turn. */

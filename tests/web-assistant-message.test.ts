@@ -38,6 +38,66 @@ test("a Stop that surfaces as an error with an abort message is not a failure", 
     assistantTerminalNotice({
       role: "assistant",
       content: [],
+      stopReason: "error",
+      errorMessage: "Request was aborted",
+    }),
+  ).toEqual({
+    kind: "stopped",
+    title: "Stopped",
+    detail: "Request was aborted",
+  });
+  expect(
+    assistantTerminalNotice({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "Request was aborted.",
+    }),
+  ).toEqual({
+    kind: "stopped",
+    title: "Stopped",
+    detail: "Request was aborted.",
+  });
+  expect(
+    assistantTerminalNotice({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "Request was aborted by the user",
+    }),
+  ).toEqual({
+    kind: "stopped",
+    title: "Stopped",
+    detail: "Request was aborted by the user",
+  });
+  expect(
+    assistantTerminalNotice({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "Request aborted",
+    }),
+  ).toEqual({
+    kind: "stopped",
+    title: "Stopped",
+    detail: "Request aborted",
+  });
+  expect(
+    assistantTerminalNotice({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "The operation was aborted before Pi could finish.",
+    }),
+  ).toEqual({
+    kind: "stopped",
+    title: "Stopped",
+    detail: "The operation was aborted before Pi could finish.",
+  });
+  expect(
+    assistantTerminalNotice({
+      role: "assistant",
+      content: [],
       stopReason: "aborted",
     }),
   ).toEqual({

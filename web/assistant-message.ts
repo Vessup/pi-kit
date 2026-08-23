@@ -19,19 +19,38 @@ export function assistantTerminalNotice(
     typeof message.errorMessage === "string" && message.errorMessage.trim()
       ? message.errorMessage.trim()
       : undefined;
-  // Pi's user-initiated Stop can surface as stopReason "error" with one of
-  // these exact runtime messages. Do not infer cancellation from arbitrary
-  // provider prose containing "abort", which could hide a genuine failure.
-  const aborted =
+  const stopDetail =
+    rawDetail
+      ?.trim()
+      .replace(/[.!?]+$/u, "")
+      .toLowerCase() ?? "";
+
+  const hasUserAbortContext = (tail: string): boolean =>
+    /\b(before\s+pi\s+could\s+finish|user|stop|button|manual|cancel(?:led)?|by\s+the\s+user)\b/u.test(
+      tail,
+    );
+
+  const startsWithUserAbortPhrase = (prefix: string): boolean => {
+    if (!stopDetail.startsWith(prefix)) return false;
+    const tail = stopDetail.slice(prefix.length).trim();
+    return tail === "" || hasUserAbortContext(tail);
+  };
+
+  const isUserAbortMessage =
     stopReason === "aborted" ||
-    rawDetail === "This operation was aborted" ||
-    rawDetail === "Request was aborted";
+    startsWithUserAbortPhrase("request was aborted") ||
+    startsWithUserAbortPhrase("request aborted") ||
+    startsWithUserAbortPhrase("this operation was aborted") ||
+    startsWithUserAbortPhrase("this operation aborted") ||
+    startsWithUserAbortPhrase("the operation was aborted") ||
+    startsWithUserAbortPhrase("the operation aborted");
+
   const detail =
     rawDetail ??
-    (aborted
+    (isUserAbortMessage
       ? "The operation was aborted before Pi could finish."
       : "Pi stopped before completing the response.");
-  return aborted
+  return isUserAbortMessage
     ? { kind: "stopped", title: "Stopped", detail }
     : { kind: "error", title: "Run failed", detail };
 }

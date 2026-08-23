@@ -288,6 +288,8 @@ type BridgeState = {
   autoTurnRouting: boolean;
   /** True while Auto itself is applying a runtime model swap. */
   autoRuntimeRouting: boolean;
+  /** A user Stop must settle as idle even when Pi reports abort as an error. */
+  abortRequested: boolean;
   /** Latest browser model choice waiting for the active turn to settle. */
   pendingModelSelection?: { provider: string; modelId: string };
   applyingModelSelection?: boolean;
@@ -1014,6 +1016,10 @@ async function executeAgentCommand(
         return;
       }
       case "abort": {
+        // Record the user intent before invoking Pi. Some providers/runtime
+        // paths surface cancellation as an error-shaped assistant message;
+        // the explicit Stop command is the authoritative classification.
+        state.abortRequested = true;
         // Invoke the main abort before acknowledging, then let subagent teardown
         // settle in the background. Compaction can delay that settlement well
         // past the browser's command bound even though Stop has taken effect.
@@ -1791,6 +1797,7 @@ export default function webSessions(pi: ExtensionAPI): void {
       pending: [],
       autoTurnRouting: false,
       autoRuntimeRouting: false,
+      abortRequested: false,
       metrics: { usage: session.usage, contextUsage: session.contextUsage },
       sourceReplacement,
     };
@@ -1887,12 +1894,21 @@ export default function webSessions(pi: ExtensionAPI): void {
       updateSession(activeBridge, { thinkingLevel: event.level });
     forward(event, ctx);
   });
-  pi.on("agent_start", (event, ctx) => forward(event, ctx, "working"));
-  // The visible run is complete at agent_end. Surface provider/runtime failures
-  // instead of making an unfinished transcript look successfully idle.
+  pi.on("agent_start", (event, ctx) => {
+    const activeBridge = activeBridgeFor(ctx);
+    if (activeBridge) activeBridge.abortRequested = false;
+    forward(event, ctx, "working");
+  });
+  // The visible run is complete at agent_end. An explicit Stop is authoritative:
+  // Pi may encode cancellation as stopReason "error", but user cancellation is
+  // not a failed session and must settle the sidebar back to idle.
   pi.on("agent_end", (event, ctx) => {
+    const activeBridge = activeBridgeFor(ctx);
     const status =
-      agentEndTerminalNotice(event)?.kind === "error" ? "error" : "idle";
+      activeBridge?.abortRequested ||
+      agentEndTerminalNotice(event)?.kind !== "error"
+        ? "idle"
+        : "error";
     forward(event, ctx, status);
   });
   pi.on("agent_settled", async (event, ctx) => {
@@ -1917,8 +1933,11 @@ export default function webSessions(pi: ExtensionAPI): void {
     forward(
       event,
       ctx,
-      activeBridge?.session.status === "error" ? "error" : "idle",
+      activeBridge?.abortRequested || activeBridge?.session.status !== "error"
+        ? "idle"
+        : "error",
     );
+    if (activeBridge) activeBridge.abortRequested = false;
     // Settlement must remain observable even if provider credential resolution
     // for the deferred model is slow. The server-side pending-model gate keeps
     // queued prompts blocked until the following model update succeeds.
