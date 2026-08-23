@@ -1,3 +1,4 @@
+import { isWebClearCommand } from "../clear-command.js";
 import { parseWebCompactCommand } from "../compact-command.js";
 import type {
   ClientToServerMessage,
@@ -48,6 +49,7 @@ export function createClientMessages(options: {
   const {
     enqueueWebFollowUp,
     webQueueEvent,
+    broadcastClearComplete,
     broadcastReloadComplete,
     sendSessionState,
   } = queue;
@@ -123,11 +125,31 @@ export function createClientMessages(options: {
       try {
         if (!record) throw new Error(`Unknown session: ${message.sessionId}`);
         const normalizedPrompt = message.message.trim();
+        const clear = isWebClearCommand(normalizedPrompt);
         const reload = isWebReloadCommand(normalizedPrompt);
         const compact = parseWebCompactCommand(normalizedPrompt);
         const worktree = parseWorktreeInvocation(message.message);
         let responseData: unknown;
-        if (reload) {
+        if (clear) {
+          if (message.images?.length)
+            throw new Error("/clear does not accept image attachments");
+          if (
+            message.streamingBehavior === "followUp" &&
+            (record.status === "working" ||
+              hasActiveWebSubagents(record.subagents))
+          ) {
+            await enqueueWebFollowUp(record, {
+              id: message.requestId,
+              message: normalizedPrompt,
+            });
+            responseData = { queued: true, reason: "followUp" };
+          } else {
+            if (message.streamingBehavior === "steer")
+              throw new Error("/clear must be queued or run while Pi is idle");
+            responseData = await routeCommand(record, { type: "clear" });
+            broadcastClearComplete(record);
+          }
+        } else if (reload) {
           if (message.images?.length)
             throw new Error("/reload does not accept image attachments");
           if (

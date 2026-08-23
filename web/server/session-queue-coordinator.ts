@@ -1,3 +1,4 @@
+import { isWebClearCommand } from "../clear-command.js";
 import { parseWebCompactCommand } from "../compact-command.js";
 import type {
   ClientCommandMessage,
@@ -62,8 +63,8 @@ export function createSessionQueueCoordinator(
       sessionId: record.id,
       event: {
         type: "web_queue_update",
-        queue: record.queue.map(({ requiredModel: _requiredModel, ...item }) =>
-          item,
+        queue: record.queue.map(
+          ({ requiredModel: _requiredModel, ...item }) => item,
         ),
       },
     };
@@ -73,9 +74,7 @@ export function createSessionQueueCoordinator(
     return queue.map((item) => ({
       ...item,
       images: item.images?.map((image) => ({ ...image })),
-      requiredModel: item.requiredModel
-        ? { ...item.requiredModel }
-        : undefined,
+      requiredModel: item.requiredModel ? { ...item.requiredModel } : undefined,
     }));
   }
 
@@ -232,6 +231,10 @@ export function createSessionQueueCoordinator(
 
   function broadcastReloadComplete(record: SessionRecord): void {
     broadcastControlComplete(record, "Reload complete.");
+  }
+
+  function broadcastClearComplete(record: SessionRecord): void {
+    broadcastControlComplete(record, "Context cleared.");
   }
 
   function broadcastCompactionComplete(record: SessionRecord): void {
@@ -403,7 +406,12 @@ export function createSessionQueueCoordinator(
     broadcastQueueDelivery(record, item, "started");
     try {
       const compact = parseWebCompactCommand(item.message);
-      if (isWebReloadCommand(item.message)) {
+      if (isWebClearCommand(item.message)) {
+        if (item.images?.length)
+          throw new Error("/clear does not accept image attachments");
+        await deliverCommand(record, { type: "clear" });
+        broadcastClearComplete(record);
+      } else if (isWebReloadCommand(item.message)) {
         if (item.images?.length)
           throw new Error("/reload does not accept image attachments");
         // Queued control commands execute through their dedicated route only after
@@ -566,6 +574,7 @@ export function createSessionQueueCoordinator(
           );
         }
         if (
+          isWebClearCommand(queued.message) ||
           isWebReloadCommand(queued.message) ||
           parseWebCompactCommand(queued.message)
         ) {
@@ -690,6 +699,11 @@ export function createSessionQueueCoordinator(
           if (seenIds.has(replacement.id))
             throw new Error(`Duplicate queue item ${replacement.id}`);
           if (
+            isWebClearCommand(replacement.message) &&
+            replacement.images?.length
+          )
+            throw new Error("/clear does not accept image attachments");
+          if (
             isWebReloadCommand(replacement.message) &&
             replacement.images?.length
           )
@@ -812,6 +826,7 @@ export function createSessionQueueCoordinator(
     cancelWebQueueWork,
     broadcastWebQueue,
     broadcastQueueDelivery,
+    broadcastClearComplete,
     broadcastReloadComplete,
     broadcastCompactionComplete,
     sendSessionState,

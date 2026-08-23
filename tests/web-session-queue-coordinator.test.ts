@@ -213,6 +213,19 @@ test("queued prompts cannot steer before their required model is active", async 
   expect(target.queue[0]?.deliveryState).toBeUndefined();
 });
 
+test("queued clear executes as a control command and announces completion", async () => {
+  const target = record([{ id: "clear", message: "/clear" }]);
+  target.agentRunning = false;
+  const { coordinator, deliveries, broadcasts } = setup(target);
+
+  await coordinator.flushWebQueue(target);
+
+  expect(deliveries).toEqual([{ type: "clear" }]);
+  expect(JSON.stringify(broadcasts)).toContain("Context cleared.");
+  expect(target.queue).toEqual([]);
+  coordinator.cancelWebQueueWork(target);
+});
+
 test("queued control commands cannot be converted into steering prompts", async () => {
   const target = record(
     [{ id: "compact", message: "/compact preserve names" }],

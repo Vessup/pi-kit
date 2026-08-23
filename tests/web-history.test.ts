@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { boundedWebHistory, messagesToWebHistory } from "../web/history.ts";
+import { ManagedRpcSession } from "../web/server/managed-rpc-session.ts";
 
 function message(id: string, text: string) {
   return {
@@ -31,6 +32,78 @@ test("web history drops entries before the latest compaction boundary", () => {
   expect(JSON.stringify(history)).toContain("summary");
   expect(JSON.stringify(history)).not.toContain("old transcript");
   expect(JSON.stringify(history)).toContain("new transcript");
+});
+
+test("web history keeps transcript messages across a clear-context marker", () => {
+  const history = boundedWebHistory([
+    message("old", "old transcript"),
+    {
+      type: "custom",
+      id: "clear",
+      customType: "vessup:clear-context",
+      timestamp: "2026-01-01T00:01:00.000Z",
+    },
+    message("new", "new transcript"),
+  ]);
+
+  expect(history.map((item) => (item as { id?: string }).id)).toEqual([
+    "old",
+    "new",
+  ]);
+});
+
+test("managed web history follows the active branch and fetches later entries incrementally", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  const calls: Array<string | undefined> = [];
+  session.getEntries = async (since?: string) => {
+    calls.push(since);
+    if (since === "active") {
+      return {
+        entries: [
+          {
+            type: "message",
+            id: "next",
+            parentId: "active",
+            message: { role: "assistant", content: "continued" },
+          },
+        ],
+        leafId: "next",
+      };
+    }
+    return {
+      entries: [
+        {
+          type: "message",
+          id: "root",
+          parentId: null,
+          message: { role: "user", content: "root" },
+        },
+        {
+          type: "message",
+          id: "abandoned",
+          parentId: "root",
+          message: { role: "assistant", content: "abandoned" },
+        },
+        {
+          type: "message",
+          id: "active",
+          parentId: "root",
+          message: { role: "assistant", content: "active" },
+        },
+      ],
+      leafId: "active",
+    };
+  };
+
+  expect(JSON.stringify(await session.getWebHistory())).not.toContain(
+    "abandoned",
+  );
+  expect(JSON.stringify(await session.getWebHistory())).toContain("continued");
+  expect(calls).toEqual([undefined, "active"]);
 });
 
 test("web history reserves space for the compaction summary", () => {

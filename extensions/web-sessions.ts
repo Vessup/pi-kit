@@ -10,6 +10,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { agentEndTerminalNotice } from "../web/assistant-message.js";
+import { WEB_CLEAR_COMMAND } from "../web/clear-command.js";
 import {
   WEB_COMPACT_COMMAND,
   WEB_COMPACT_EXTENSION_COMMAND,
@@ -52,6 +53,7 @@ import {
   AUTO_ROUTER_COMPACTION_EVENT,
   AUTO_ROUTER_MODEL_ROUTING_EVENT,
 } from "./auto-router.js";
+import { clearSessionContext } from "./clear-context.js";
 import {
   FOOTER_CONTRIBUTION_EVENT,
   type FooterContribution,
@@ -144,7 +146,8 @@ function bridgeCommandList(pi: ExtensionAPI) {
       (command) =>
         command.source === "prompt" ||
         command.source === "skill" ||
-        command.name === "worktree",
+        command.name === "worktree" ||
+        command.name === "clear",
     )
     .map((command) => ({
       name: command.name,
@@ -166,6 +169,14 @@ function bridgeCommandList(pi: ExtensionAPI) {
       name: WEB_COMPACT_COMMAND.name,
       description: WEB_COMPACT_COMMAND.description,
       source: "extension",
+      location: "temporary",
+    });
+  }
+  if (!commands.some((command) => command.name === "clear")) {
+    commands.unshift({
+      name: WEB_CLEAR_COMMAND.name,
+      description: WEB_CLEAR_COMMAND.description,
+      source: WEB_CLEAR_COMMAND.source,
       location: "temporary",
     });
   }
@@ -1083,6 +1094,12 @@ async function executeAgentCommand(
           throw new Error("Wait for Pi to become idle before reloading");
         pi.sendUserMessage(`/web-reload ${requestId}`);
         return;
+      case "clear":
+        if (!state.ctx.isIdle())
+          throw new Error("Wait for Pi to become idle before clearing context");
+        clearSessionContext(pi);
+        respond(state, requestId, true, { cleared: true });
+        return;
       case "create_worktree":
       case "create_worktree_v2": {
         if (!state.ctx.isIdle())
@@ -1426,9 +1443,7 @@ export default function webSessions(pi: ExtensionAPI): void {
         updateSession(bridge, {
           model: selectedModel,
           lastModel:
-            typeof value.restoreRoute === "string"
-              ? value.restoreRoute
-              : null,
+            typeof value.restoreRoute === "string" ? value.restoreRoute : null,
         });
       }
     }
@@ -1510,9 +1525,7 @@ export default function webSessions(pi: ExtensionAPI): void {
     });
   };
 
-  const activeBridgeFor = (
-    ctx: ExtensionContext,
-  ): BridgeState | undefined => {
+  const activeBridgeFor = (ctx: ExtensionContext): BridgeState | undefined => {
     const state = bridge;
     return state &&
       !state.closed &&
@@ -1877,7 +1890,8 @@ export default function webSessions(pi: ExtensionAPI): void {
   });
   pi.on("thinking_level_select", (event, ctx) => {
     const activeBridge = activeBridgeFor(ctx);
-    if (activeBridge) updateSession(activeBridge, { thinkingLevel: event.level });
+    if (activeBridge)
+      updateSession(activeBridge, { thinkingLevel: event.level });
     forward(event, ctx);
   });
   pi.on("agent_start", (event, ctx) => forward(event, ctx, "working"));

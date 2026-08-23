@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import {
+  buildContextEntries,
+  type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 import { WEB_COMPACT_EXTENSION_COMMAND } from "../compact-command.js";
+import { boundedWebHistory, messagesToWebHistory } from "../history.js";
 import type { RpcSessionCommand } from "../protocol.js";
 import { SerializedWriter } from "./serialized-writer.js";
 
@@ -134,6 +139,8 @@ export class ManagedRpcSession {
       }
     | undefined;
   private reloadInFlight: Promise<void> | undefined;
+  private webHistoryEntries: SessionEntry[] = [];
+  private webHistoryCursor: string | undefined;
   private readonly lineWriter = new SerializedWriter<string>((line) =>
     this.writeLineNow(line),
   );
@@ -595,6 +602,40 @@ export class ManagedRpcSession {
     return await this.send({ type: "get_messages" });
   }
 
+  /** Prefer branch-aware raw entries so context filters such as /clear never erase transcript history. */
+  async getWebHistory(): Promise<unknown[]> {
+    try {
+      let snapshot: { entries: unknown[]; leafId: string | null };
+      try {
+        snapshot = await this.getEntries(this.webHistoryCursor);
+      } catch (error) {
+        if (!this.webHistoryCursor) throw error;
+        snapshot = await this.getEntries();
+        this.webHistoryEntries = [];
+      }
+
+      let entries = [
+        ...this.webHistoryEntries,
+        ...(snapshot.entries as SessionEntry[]),
+      ];
+      if (
+        snapshot.leafId &&
+        !entries.some((entry) => entry.id === snapshot.leafId)
+      ) {
+        snapshot = await this.getEntries();
+        entries = snapshot.entries as SessionEntry[];
+      }
+      const branch = buildContextEntries(entries, snapshot.leafId);
+      this.webHistoryEntries = branch;
+      const last = snapshot.entries.at(-1) as { id?: unknown } | undefined;
+      if (typeof last?.id === "string") this.webHistoryCursor = last.id;
+      return boundedWebHistory(branch);
+    } catch {
+      // Older Pi RPC runtimes may not expose get_entries.
+      return messagesToWebHistory((await this.getMessages()).messages);
+    }
+  }
+
   async getSessionStats(): Promise<Record<string, unknown>> {
     return await this.send({ type: "get_session_stats" });
   }
@@ -606,11 +647,18 @@ export class ManagedRpcSession {
   }
 
   async fork(entryId: string): Promise<{ text: string; cancelled: boolean }> {
-    return await this.send({ type: "fork", entryId });
+    const result = await this.send<{ text: string; cancelled: boolean }>({
+      type: "fork",
+      entryId,
+    });
+    if (!result.cancelled) this.resetWebHistory();
+    return result;
   }
 
   async clone(): Promise<{ cancelled: boolean }> {
-    return await this.send({ type: "clone" });
+    const result = await this.send<{ cancelled: boolean }>({ type: "clone" });
+    if (!result.cancelled) this.resetWebHistory();
+    return result;
   }
 
   async compact(customInstructions?: string): Promise<unknown> {
@@ -635,10 +683,7 @@ export class ManagedRpcSession {
       : `/${WEB_COMPACT_EXTENSION_COMMAND}`;
     try {
       const [, result] = await Promise.all([
-        this.send(
-          { type: "prompt", message },
-          LONG_RUNNING_COMMAND_TIMEOUT_MS,
-        ),
+        this.send({ type: "prompt", message }, LONG_RUNNING_COMMAND_TIMEOUT_MS),
         completion,
       ]);
       return result;
@@ -736,8 +781,10 @@ export class ManagedRpcSession {
           replacement &&
           replacement.previousSessionId === previousId &&
           replacement.replacementSessionId === state.sessionId
-        )
+        ) {
+          this.resetWebHistory();
           return;
+        }
       }
       await Bun.sleep(25);
     }
@@ -771,6 +818,12 @@ export class ManagedRpcSession {
 
   async switchSession(sessionPath: string): Promise<void> {
     await this.send({ type: "switch_session", sessionPath });
+    this.resetWebHistory();
+  }
+
+  private resetWebHistory(): void {
+    this.webHistoryEntries = [];
+    this.webHistoryCursor = undefined;
   }
 
   async shutdown(): Promise<void> {

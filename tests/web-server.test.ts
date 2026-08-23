@@ -4219,7 +4219,7 @@ test("failed native compactions do not announce completion", async () => {
   agent.close();
 }, 10_000);
 
-test("web reload survives a native bridge reconnect", async () => {
+test("web clear reports completion and reload survives a native bridge reconnect", async () => {
   tempDir = await mkdtemp(join(tmpdir(), "pi-kit-native-reload-test-"));
   const statePath = join(tempDir, "server.json");
   child = Bun.spawn({
@@ -4265,6 +4265,109 @@ test("web reload survives a native bridge reconnect", async () => {
   };
   const firstAgent = await connectAgent();
   await Bun.sleep(25);
+
+  const clearCommand = new Promise<{ requestId: string }>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error("clear command was not routed to native Pi")),
+      3_000,
+    );
+    firstAgent.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        command?: { type?: string };
+      };
+      if (
+        message.type !== "agent.command" ||
+        !message.requestId ||
+        message.command?.type !== "clear"
+      )
+        return;
+      clearTimeout(timeout);
+      resolve({ requestId: message.requestId });
+    };
+  });
+  const clearResult = new Promise<{
+    response: unknown;
+    confirmation: string;
+  }>((resolve, reject) => {
+    const client = browserSocket(`${socketUrl}/ws/client`);
+    const requestId = crypto.randomUUID();
+    let sent = false;
+    let response: unknown;
+    let confirmation: string | undefined;
+    const timeout = setTimeout(() => {
+      client.close();
+      reject(new Error("native clear response timed out"));
+    }, 5_000);
+    const finish = () => {
+      if (response === undefined || confirmation === undefined) return;
+      clearTimeout(timeout);
+      client.close();
+      resolve({ response, confirmation });
+    };
+    client.onopen = () => client.send(JSON.stringify({ type: "client.hello" }));
+    client.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        success?: boolean;
+        data?: unknown;
+        error?: string;
+        event?: {
+          type?: string;
+          message?: { content?: Array<{ type?: string; text?: string }> };
+        };
+      };
+      if (message.type === "server.snapshot")
+        client.send(JSON.stringify({ type: "client.subscribe", sessionId }));
+      if (message.type === "server.history" && !sent) {
+        sent = true;
+        client.send(
+          JSON.stringify({
+            type: "client.prompt",
+            requestId,
+            sessionId,
+            message: "/clear",
+            images: [],
+          }),
+        );
+      }
+      if (
+        message.type === "server.event" &&
+        message.event?.type === "message_end"
+      ) {
+        confirmation = message.event.message?.content?.find(
+          (part) => part.type === "text",
+        )?.text;
+        finish();
+      }
+      if (message.type !== "server.response" || message.requestId !== requestId)
+        return;
+      if (!message.success) {
+        clearTimeout(timeout);
+        client.close();
+        reject(new Error(message.error ?? "native clear failed"));
+        return;
+      }
+      response = message.data;
+      finish();
+    };
+  });
+  const routedClear = await clearCommand;
+  firstAgent.send(
+    JSON.stringify({
+      type: "agent.response",
+      requestId: routedClear.requestId,
+      success: true,
+      data: { cleared: true },
+    }),
+  );
+  expect(await clearResult).toEqual({
+    response: { cleared: true },
+    confirmation: "Context cleared.",
+  });
+
   const result = new Promise<unknown>((resolve, reject) => {
     const client = browserSocket(`${socketUrl}/ws/client`);
     const clientRequestId = crypto.randomUUID();

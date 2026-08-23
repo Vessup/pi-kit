@@ -14,6 +14,7 @@ import { PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { agentEndTerminalNotice } from "../assistant-message";
+import { includeWebClearCommand, isWebClearCommand } from "../clear-command";
 import {
   includeWebCompactCommand,
   parseWebCompactCommand,
@@ -66,10 +67,6 @@ import {
 } from "./app-preferences";
 import { NewSessionDialog } from "./components/new-session-dialog";
 import {
-  isQueuedFollowUpResponse,
-  shouldShowOptimisticPrompt,
-} from "./composer-send";
-import {
   DeleteSessionDialog,
   ForkSessionDialog,
   RenameSessionDialog,
@@ -80,6 +77,10 @@ import {
   SidebarFilterButton,
 } from "./components/session-sidebar";
 import { Button } from "./components/ui/button";
+import {
+  isQueuedFollowUpResponse,
+  shouldShowOptimisticPrompt,
+} from "./composer-send";
 import { assertClientPromptPayloadFits } from "./image-payload";
 import { cn } from "./lib/utils";
 import {
@@ -918,10 +919,12 @@ export function App() {
             ? options.thinkingLevels
             : [],
           commands: includeWebCompactCommand(
-            includeWebReloadCommand(
-              Array.isArray(options.commands)
-                ? options.commands
-                : current.commands,
+            includeWebClearCommand(
+              includeWebReloadCommand(
+                Array.isArray(options.commands)
+                  ? options.commands
+                  : current.commands,
+              ),
             ),
           ),
         }));
@@ -954,8 +957,10 @@ export function App() {
         setSessionOptions((current) => ({
           ...current,
           commands: includeWebCompactCommand(
-            includeWebReloadCommand(
-              Array.isArray(response?.commands) ? response.commands : [],
+            includeWebClearCommand(
+              includeWebReloadCommand(
+                Array.isArray(response?.commands) ? response.commands : [],
+              ),
             ),
           ),
         }));
@@ -967,7 +972,7 @@ export function App() {
           setSessionOptions((current) => ({
             ...current,
             commands: includeWebCompactCommand(
-              includeWebReloadCommand(current.commands),
+              includeWebClearCommand(includeWebReloadCommand(current.commands)),
             ),
           }));
         }
@@ -1058,6 +1063,7 @@ export function App() {
       const worktreeCommand = /^\/worktree(?:\s|$)/.test(message.trim());
       const compactCommand = parseWebCompactCommand(message);
       const controlCommand =
+        isWebClearCommand(message) ||
         isWebReloadCommand(message) ||
         compactCommand !== undefined ||
         worktreeCommand;
@@ -1195,7 +1201,7 @@ export function App() {
         // exclusively in the queue until web_queue_delivery starts.
         return;
       }
-      if (isWebReloadCommand(message)) {
+      if (isWebClearCommand(message) || isWebReloadCommand(message)) {
         const next = entriesRef.current.filter(
           (entry) => entry.id !== optimisticId,
         );

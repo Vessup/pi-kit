@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { isAutoModelReference } from "../model-status.js";
 import {
   agentEndTerminalNotice,
   assistantTerminalNotice,
 } from "../assistant-message.js";
-import { messagesToWebHistory } from "../history.js";
+import { isAutoModelReference } from "../model-status.js";
 import type {
   ServerEventMessage,
   ServerHistoryMessage,
@@ -364,14 +363,14 @@ export function createManagedSessionLauncher(options: {
             // notice can wait for it before broadcasting; otherwise the notice
             // would be wiped by this history replacement on subscribed clients.
             const refresh: Promise<void> = runtimeSession
-              .getMessages()
-              .then(({ messages }) => {
+              .getWebHistory()
+              .then((history) => {
                 if (
                   record.managed !== runtimeSession ||
                   runtime.sessions.get(record.id) !== record
                 )
                   return;
-                replaceRecordHistory(record, messagesToWebHistory(messages));
+                replaceRecordHistory(record, history);
                 broadcastToSessionClients(record.id, {
                   type: "server.history",
                   sessionId: record.id,
@@ -437,10 +436,7 @@ export function createManagedSessionLauncher(options: {
         runtime.sessions.set(record.id, record);
       }
       try {
-        replaceRecordHistory(
-          record,
-          messagesToWebHistory((await managed.getMessages()).messages),
-        );
+        replaceRecordHistory(record, await managed.getWebHistory());
       } catch {
         // A failed context request must not publish a blank active resume. Read only
         // a bounded suffix instead of hydrating the append-only session archive.

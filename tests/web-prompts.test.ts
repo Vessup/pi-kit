@@ -3,6 +3,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  includeWebClearCommand,
+  isWebClearCommand,
+} from "../web/clear-command.ts";
+import {
   includeWebCompactCommand,
   parseWebCompactCommand,
 } from "../web/compact-command.ts";
@@ -76,6 +80,13 @@ test("prompt arguments preserve empty and escaped quoted values", async () => {
   ).rejects.toThrow('Unterminated " quote');
 });
 
+test("web clear routing only accepts the exact command", () => {
+  expect(isWebClearCommand("/clear")).toBe(true);
+  expect(isWebClearCommand("/clear   ")).toBe(true);
+  expect(isWebClearCommand("/clear now")).toBe(false);
+  expect(isWebClearCommand("please /clear")).toBe(false);
+});
+
 test("web reload routing only accepts the exact built-in command", () => {
   expect(isWebReloadCommand("/reload")).toBe(true);
   expect(isWebReloadCommand("/reload   ")).toBe(true);
@@ -94,23 +105,26 @@ test("web compact routing accepts optional instructions without matching prose",
 
 test("the web slash menu exposes control commands across stale native metadata", () => {
   const commands = includeWebCompactCommand(
-    includeWebReloadCommand([
-      {
-        name: "web-reload",
-        description: "internal",
-        source: "extension",
-        location: "temporary",
-      },
-      {
-        name: "address-pr",
-        description: "Address a PR",
-        source: "prompt",
-        location: "user",
-      },
-    ]),
+    includeWebClearCommand(
+      includeWebReloadCommand([
+        {
+          name: "web-reload",
+          description: "internal",
+          source: "extension",
+          location: "temporary",
+        },
+        {
+          name: "address-pr",
+          description: "Address a PR",
+          source: "prompt",
+          location: "user",
+        },
+      ]),
+    ),
   );
   expect(commands.map((command) => command.name)).toEqual([
     "compact",
+    "clear",
     "reload",
     "address-pr",
   ]);
@@ -122,6 +136,11 @@ test("the web slash menu exposes control commands across stale native metadata",
   expect(
     includeWebCompactCommand(commands).filter(
       (command) => command.name === "compact",
+    ),
+  ).toHaveLength(1);
+  expect(
+    includeWebClearCommand(commands).filter(
+      (command) => command.name === "clear",
     ),
   ).toHaveLength(1);
 });
