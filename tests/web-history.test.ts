@@ -49,6 +49,11 @@ test("web history keeps the transcript across a clear-boundary compaction", () =
     message("new", "new transcript"),
   ]);
 
+  expect(history.map((item) => (item as { id?: string }).id)).toEqual([
+    "old",
+    "web-compaction-compact",
+    "new",
+  ]);
   expect(JSON.stringify(history)).toContain("old transcript");
   expect(JSON.stringify(history)).toContain("post-clear summary");
   expect(JSON.stringify(history)).toContain("new transcript");
@@ -156,6 +161,29 @@ test("managed clear waits for a newly appended context boundary", async () => {
   session.send = async () => undefined;
 
   await expect(session.clear()).resolves.toEqual({ cleared: true });
+  expect(entriesCall).toBe(2);
+});
+
+test("managed clear treats post-dispatch history failures as uncertain", async () => {
+  const session = new ManagedRpcSession({
+    cwd: "/repo",
+    onEvent: () => undefined,
+    onExit: () => undefined,
+  });
+  let entriesCall = 0;
+  session.getCommands = async () => ({
+    commands: [{ name: "clear" }],
+  });
+  session.getEntries = async () => {
+    entriesCall += 1;
+    if (entriesCall === 1) return { entries: [{ id: "before" }] };
+    throw new Error("history transport timed out");
+  };
+  session.send = async () => undefined;
+
+  await expect(session.clear()).rejects.toMatchObject({
+    name: "CommandDeliveryUncertainError",
+  });
   expect(entriesCall).toBe(2);
 });
 

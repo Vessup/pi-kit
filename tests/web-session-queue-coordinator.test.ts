@@ -221,6 +221,14 @@ test("queued clear executes as a control command and announces completion", asyn
   await coordinator.flushWebQueue(target);
 
   expect(deliveries).toEqual([{ type: "clear" }]);
+  expect(
+    broadcasts.some(
+      (message) =>
+        message.type === "server.event" &&
+        message.event.type === "web_queue_delivery" &&
+        message.event.phase === "completed",
+    ),
+  ).toBe(true);
   expect(JSON.stringify(broadcasts)).toContain("Context cleared.");
   expect(target.queue).toEqual([]);
   coordinator.cancelWebQueueWork(target);

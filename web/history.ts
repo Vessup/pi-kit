@@ -133,15 +133,13 @@ export function boundedWebHistory(
   const sanitizedSummary = summary
     ? sanitizedEntry(summary, maxBytes)
     : undefined;
-  const selected: unknown[] = [];
-  let bytes =
-    2 +
-    (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes
-      ? sanitizedSummary.bytes + 1
-      : 0);
-  const availableEntries =
-    maxEntries -
-    (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes ? 1 : 0);
+  const selected: Array<{ entry: unknown; index: number }> = [];
+  const summaryForOutput =
+    sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes
+      ? sanitizedSummary
+      : undefined;
+  let bytes = 2 + (summaryForOutput ? summaryForOutput.bytes + 1 : 0);
+  const availableEntries = maxEntries - (summaryForOutput ? 1 : 0);
   for (
     let index = visible.length - 1;
     index >= 0 && selected.length < availableEntries;
@@ -151,13 +149,26 @@ export function boundedWebHistory(
     if (entry === summary) continue;
     const sanitized = sanitizedEntry(entry, maxBytes);
     if (!sanitized || sanitized.bytes + bytes > maxBytes) continue;
-    selected.push(sanitized.entry);
+    selected.push({ entry: sanitized.entry, index });
     bytes += sanitized.bytes + 1;
   }
   selected.reverse();
-  if (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes)
-    selected.unshift(sanitizedSummary.entry);
-  return selected;
+  if (summaryForOutput) {
+    const summaryIndex = visible.indexOf(summary as RecordValue);
+    if (preserveTranscript) {
+      const insertionIndex = selected.findIndex(
+        ({ index }) => index > summaryIndex,
+      );
+      selected.splice(
+        insertionIndex < 0 ? selected.length : insertionIndex,
+        0,
+        { entry: summaryForOutput.entry, index: summaryIndex },
+      );
+    } else {
+      selected.unshift({ entry: summaryForOutput.entry, index: summaryIndex });
+    }
+  }
+  return selected.map(({ entry }) => entry);
 }
 
 export function webHistoryByteLength(entries: readonly unknown[]): number {

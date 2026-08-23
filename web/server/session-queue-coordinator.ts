@@ -204,7 +204,7 @@ export function createSessionQueueCoordinator(
   function broadcastQueueDelivery(
     record: SessionRecord,
     item: WebQueuedMessage,
-    phase: "started" | "failed" | "uncertain",
+    phase: "started" | "completed" | "failed" | "uncertain",
     error?: string,
   ): void {
     broadcast(record.id, {
@@ -410,6 +410,7 @@ export function createSessionQueueCoordinator(
         if (item.images?.length)
           throw new Error("/clear does not accept image attachments");
         await deliverCommand(record, { type: "clear" });
+        broadcastQueueDelivery(record, item, "completed");
         broadcastClearComplete(record);
       } else if (isWebReloadCommand(item.message)) {
         if (item.images?.length)

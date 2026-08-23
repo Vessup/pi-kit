@@ -612,6 +612,11 @@ export function App() {
                   )
                 ? immediateOptimisticId
                 : `optimistic-queued-${item.id}`;
+          const queuedOptimisticIds = new Set([
+            optimisticId,
+            immediateOptimisticId,
+            `optimistic-queued-${item.id}`,
+          ]);
           if (event.phase === "started") {
             // Atomically move the follow-up out of the editable queue and into the
             // normal transcript before the server asks Pi to begin its turn.
@@ -644,9 +649,12 @@ export function App() {
               entriesRef.current = next;
               setEntries(next);
             }
-          } else if (event.phase === "failed") {
+          } else if (event.phase === "completed" || event.phase === "failed") {
+            // Control commands do not produce an authoritative user message.
+            // Remove their optimistic queue bubble when delivery completes (or
+            // when a normal rejection rolls it back).
             const next = entriesRef.current.filter(
-              (entry) => entry.id !== optimisticId,
+              (entry) => !entry.id || !queuedOptimisticIds.has(entry.id),
             );
             entriesRef.current = next;
             setEntries(next);

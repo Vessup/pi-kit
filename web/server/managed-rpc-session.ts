@@ -798,24 +798,32 @@ export class ManagedRpcSession {
       { type: "prompt", message: "/clear" },
       LONG_RUNNING_COMMAND_TIMEOUT_MS,
     );
-    const deadline = Date.now() + LONG_RUNNING_COMMAND_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      const snapshot = await this.getEntries();
-      const marker = snapshot.entries.find(
-        (entry) =>
-          typeof entry === "object" &&
-          entry !== null &&
-          (entry as { type?: unknown }).type === "custom" &&
-          (entry as { customType?: unknown }).customType ===
-            WEB_CLEAR_CONTEXT_ENTRY &&
-          typeof (entry as { id?: unknown }).id === "string" &&
-          !knownEntryIds.has((entry as { id: string }).id),
-      );
-      if (marker) {
-        this.resetWebHistory();
-        return { cleared: true };
+    try {
+      const deadline = Date.now() + LONG_RUNNING_COMMAND_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const snapshot = await this.getEntries();
+        const marker = snapshot.entries.find(
+          (entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as { type?: unknown }).type === "custom" &&
+            (entry as { customType?: unknown }).customType ===
+              WEB_CLEAR_CONTEXT_ENTRY &&
+            typeof (entry as { id?: unknown }).id === "string" &&
+            !knownEntryIds.has((entry as { id: string }).id),
+        );
+        if (marker) {
+          this.resetWebHistory();
+          return { cleared: true };
+        }
+        await Bun.sleep(25);
       }
-      await Bun.sleep(25);
+    } catch (error) {
+      if (error instanceof CommandDeliveryUncertainError) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new CommandDeliveryUncertainError(
+        `Could not verify /clear after dispatch: ${message}`,
+      );
     }
     throw new CommandDeliveryUncertainError(
       "Timed out waiting for /clear to append its context boundary",
