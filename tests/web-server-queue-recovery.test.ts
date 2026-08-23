@@ -1,14 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-  mkdir,
-  mkdtemp,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  join,
-} from "node:path";
+import { join } from "node:path";
 import {
   browserSocket,
   sessionCommand,
@@ -538,4 +531,3 @@ test("restored uncertain delivery is never automatic and requires explicit recon
   expect(prompts).toBe(0);
   agent.close();
 }, 10_000);
-

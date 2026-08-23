@@ -3,6 +3,11 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  isWebClearCommand,
+  isWebClearContextCommand,
+  isWebClearInvocation,
+} from "../web/clear-command.ts";
+import {
   includeWebCompactCommand,
   parseWebCompactCommand,
 } from "../web/compact-command.ts";
@@ -76,6 +81,37 @@ test("prompt arguments preserve empty and escaped quoted values", async () => {
   ).rejects.toThrow('Unterminated " quote');
 });
 
+test("web clear routing only accepts the exact command", () => {
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "extension",
+      sourceInfo: { path: "/repo/extensions/clear-context.ts" },
+    }),
+  ).toBe(true);
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "extension",
+      sourceInfo: { path: "/repo/extensions/other.ts" },
+    }),
+  ).toBe(false);
+  expect(
+    isWebClearContextCommand({
+      name: "clear",
+      source: "prompt",
+      sourceInfo: { path: "/repo/prompts/clear.md" },
+    }),
+  ).toBe(false);
+  expect(isWebClearCommand("/clear")).toBe(true);
+  expect(isWebClearCommand("/clear   ")).toBe(true);
+  expect(isWebClearCommand("/clear now")).toBe(false);
+  expect(isWebClearCommand("please /clear")).toBe(false);
+  expect(isWebClearInvocation("/clear now")).toBe(true);
+  expect(isWebClearInvocation("/clear")).toBe(true);
+  expect(isWebClearInvocation("/clearance")).toBe(false);
+});
+
 test("web reload routing only accepts the exact built-in command", () => {
   expect(isWebReloadCommand("/reload")).toBe(true);
   expect(isWebReloadCommand("/reload   ")).toBe(true);
@@ -92,7 +128,7 @@ test("web compact routing accepts optional instructions without matching prose",
   expect(parseWebCompactCommand("/compacted")).toBeUndefined();
 });
 
-test("the web slash menu exposes control commands across stale native metadata", () => {
+test("the web slash menu does not invent clear on stale native metadata", () => {
   const commands = includeWebCompactCommand(
     includeWebReloadCommand([
       {
@@ -124,6 +160,7 @@ test("the web slash menu exposes control commands across stale native metadata",
       (command) => command.name === "compact",
     ),
   ).toHaveLength(1);
+  expect(commands.some((command) => command.name === "clear")).toBe(false);
 });
 
 test("web skill commands stay intact with their arguments", async () => {

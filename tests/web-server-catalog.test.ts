@@ -8,13 +8,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  join,
-} from "node:path";
-import {
-  browserSocket,
-  waitForState,
-} from "./web-server-test-helpers.ts";
+import { join } from "node:path";
+import { browserSocket, waitForState } from "./web-server-test-helpers.ts";
 
 let child: Bun.Subprocess | undefined;
 let evictedDaemon: Bun.Subprocess | undefined;
@@ -517,4 +512,3 @@ for await (const line of lines) {
     client.close();
   }
 }, 10_000);
-

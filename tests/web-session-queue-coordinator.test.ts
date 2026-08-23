@@ -213,6 +213,41 @@ test("queued prompts cannot steer before their required model is active", async 
   expect(target.queue[0]?.deliveryState).toBeUndefined();
 });
 
+test("queued clear executes as a control command and announces completion", async () => {
+  const target = record([{ id: "clear", message: "/clear" }]);
+  target.agentRunning = false;
+  const { coordinator, deliveries, broadcasts } = setup(target);
+
+  await coordinator.flushWebQueue(target);
+
+  expect(deliveries).toEqual([{ type: "clear" }]);
+  expect(
+    broadcasts.some(
+      (message) =>
+        message.type === "server.event" &&
+        message.event.type === "web_queue_delivery" &&
+        message.event.phase === "completed",
+    ),
+  ).toBe(true);
+  expect(JSON.stringify(broadcasts)).toContain("Context cleared.");
+  expect(target.queue).toEqual([]);
+  coordinator.cancelWebQueueWork(target);
+});
+
+test("queue edits reject clear arguments", async () => {
+  const target = record([{ id: "clear", message: "/clear" }]);
+  const { coordinator, deliveries } = setup(target);
+
+  await expect(
+    coordinator.routeQueueCommand(target, {
+      type: "replace_queue",
+      queue: [{ id: "clear", message: "/clear unexpected" }],
+    }),
+  ).rejects.toThrow("/clear does not accept arguments");
+  expect(target.queue).toEqual([{ id: "clear", message: "/clear" }]);
+  expect(deliveries).toEqual([]);
+});
+
 test("queued control commands cannot be converted into steering prompts", async () => {
   const target = record(
     [{ id: "compact", message: "/compact preserve names" }],

@@ -1,3 +1,4 @@
+import { isWebClearContextCommand } from "../clear-command.js";
 import {
   includeWebCompactCommand,
   isPrivateWebSessionCommand,
@@ -138,10 +139,12 @@ export class SlashCommandService {
       .filter(
         (command) =>
           !isPrivateWebSessionCommand(command.name) &&
-          (includeExtensions ||
-            command.source === "prompt" ||
-            command.source === "skill" ||
-            command.name === "worktree"),
+          (command.name === "clear"
+            ? isWebClearContextCommand(command)
+            : includeExtensions ||
+              command.source === "prompt" ||
+              command.source === "skill" ||
+              command.name === "worktree"),
       )
       .map((command) => ({
         name: command.name,

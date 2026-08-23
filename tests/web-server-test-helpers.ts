@@ -1356,4 +1356,3 @@ export async function waitForMirroredSession(port: number): Promise<string> {
   }
   throw new Error("native Pi session did not register with the web server");
 }
-

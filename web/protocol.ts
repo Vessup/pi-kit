@@ -410,6 +410,7 @@ export type AgentCommand =
   | { type: "set_thinking_level"; level: string }
   | { type: "shutdown" }
   | { type: "reload" }
+  | { type: "clear" }
   | {
       type: "create_worktree";
       repository: string;

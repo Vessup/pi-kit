@@ -10,6 +10,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { agentEndTerminalNotice } from "../web/assistant-message.js";
+import { isWebClearContextCommand } from "../web/clear-command.js";
 import {
   WEB_COMPACT_COMMAND,
   WEB_COMPACT_EXTENSION_COMMAND,
@@ -52,6 +53,7 @@ import {
   AUTO_ROUTER_COMPACTION_EVENT,
   AUTO_ROUTER_MODEL_ROUTING_EVENT,
 } from "./auto-router.js";
+import { clearSessionContext } from "./clear-context.js";
 import {
   FOOTER_CONTRIBUTION_EVENT,
   type FooterContribution,
@@ -140,11 +142,12 @@ export function isScopedModelAllowed(
 function bridgeCommandList(pi: ExtensionAPI) {
   const commands = pi
     .getCommands()
-    .filter(
-      (command) =>
-        command.source === "prompt" ||
-        command.source === "skill" ||
-        command.name === "worktree",
+    .filter((command) =>
+      command.name === "clear"
+        ? isWebClearContextCommand(command)
+        : command.source === "prompt" ||
+          command.source === "skill" ||
+          command.name === "worktree",
     )
     .map((command) => ({
       name: command.name,
@@ -286,6 +289,8 @@ type BridgeState = {
   autoTurnRouting: boolean;
   /** True while Auto itself is applying a runtime model swap. */
   autoRuntimeRouting: boolean;
+  /** A user Stop must settle as idle even when Pi reports abort as an error. */
+  abortRequested: boolean;
   /** Latest browser model choice waiting for the active turn to settle. */
   pendingModelSelection?: { provider: string; modelId: string };
   applyingModelSelection?: boolean;
@@ -1012,6 +1017,10 @@ async function executeAgentCommand(
         return;
       }
       case "abort": {
+        // Record the user intent before invoking Pi. Some providers/runtime
+        // paths surface cancellation as an error-shaped assistant message;
+        // the explicit Stop command is the authoritative classification.
+        state.abortRequested = true;
         // Invoke the main abort before acknowledging, then let subagent teardown
         // settle in the background. Compaction can delay that settlement well
         // past the browser's command bound even though Stop has taken effect.
@@ -1082,6 +1091,14 @@ async function executeAgentCommand(
         if (!state.ctx.isIdle())
           throw new Error("Wait for Pi to become idle before reloading");
         pi.sendUserMessage(`/web-reload ${requestId}`);
+        return;
+      case "clear":
+        if (!pi.getCommands().some(isWebClearContextCommand))
+          throw new Error("Pi clear context support is unavailable");
+        if (!state.ctx.isIdle())
+          throw new Error("Wait for Pi to become idle before clearing context");
+        clearSessionContext(pi);
+        respond(state, requestId, true, { cleared: true });
         return;
       case "create_worktree":
       case "create_worktree_v2": {
@@ -1309,11 +1326,12 @@ async function connect(pi: ExtensionAPI, state: BridgeState): Promise<void> {
         type: "agent.hello",
         session: state.session,
         historyMode: "replace",
-        // Send only active, compaction-aware history and bound its encoded size.
-        // The append-only JSONL can be hundreds of MB after old context is gone.
-        entries: boundedWebHistory(
-          state.ctx.sessionManager.buildContextEntries(),
-        ),
+        // Send the raw active branch and bound its encoded size. The append-only
+        // JSONL can be hundreds of MB after old context is gone. Keep raw entries
+        // here: buildContextEntries() is already
+        // compaction-projected and would discard the pre-clear transcript before
+        // boundedWebHistory can recognize a clear-boundary compaction.
+        entries: boundedWebHistory(state.ctx.sessionManager.getBranch()),
         // Forward the session's --models scope so the daemon's model picker
         // shows the same list the TUI would.
         scopedModels: state.ctx.scopedModels.map((item) => ({
@@ -1426,9 +1444,7 @@ export default function webSessions(pi: ExtensionAPI): void {
         updateSession(bridge, {
           model: selectedModel,
           lastModel:
-            typeof value.restoreRoute === "string"
-              ? value.restoreRoute
-              : null,
+            typeof value.restoreRoute === "string" ? value.restoreRoute : null,
         });
       }
     }
@@ -1510,9 +1526,7 @@ export default function webSessions(pi: ExtensionAPI): void {
     });
   };
 
-  const activeBridgeFor = (
-    ctx: ExtensionContext,
-  ): BridgeState | undefined => {
+  const activeBridgeFor = (ctx: ExtensionContext): BridgeState | undefined => {
     const state = bridge;
     return state &&
       !state.closed &&
@@ -1785,6 +1799,7 @@ export default function webSessions(pi: ExtensionAPI): void {
       pending: [],
       autoTurnRouting: false,
       autoRuntimeRouting: false,
+      abortRequested: false,
       metrics: { usage: session.usage, contextUsage: session.contextUsage },
       sourceReplacement,
     };
@@ -1877,15 +1892,25 @@ export default function webSessions(pi: ExtensionAPI): void {
   });
   pi.on("thinking_level_select", (event, ctx) => {
     const activeBridge = activeBridgeFor(ctx);
-    if (activeBridge) updateSession(activeBridge, { thinkingLevel: event.level });
+    if (activeBridge)
+      updateSession(activeBridge, { thinkingLevel: event.level });
     forward(event, ctx);
   });
-  pi.on("agent_start", (event, ctx) => forward(event, ctx, "working"));
-  // The visible run is complete at agent_end. Surface provider/runtime failures
-  // instead of making an unfinished transcript look successfully idle.
+  pi.on("agent_start", (event, ctx) => {
+    const activeBridge = activeBridgeFor(ctx);
+    if (activeBridge) activeBridge.abortRequested = false;
+    forward(event, ctx, "working");
+  });
+  // The visible run is complete at agent_end. An explicit Stop is authoritative:
+  // Pi may encode cancellation as stopReason "error", but user cancellation is
+  // not a failed session and must settle the sidebar back to idle.
   pi.on("agent_end", (event, ctx) => {
+    const activeBridge = activeBridgeFor(ctx);
     const status =
-      agentEndTerminalNotice(event)?.kind === "error" ? "error" : "idle";
+      activeBridge?.abortRequested ||
+      agentEndTerminalNotice(event)?.kind !== "error"
+        ? "idle"
+        : "error";
     forward(event, ctx, status);
   });
   pi.on("agent_settled", async (event, ctx) => {
@@ -1910,8 +1935,11 @@ export default function webSessions(pi: ExtensionAPI): void {
     forward(
       event,
       ctx,
-      activeBridge?.session.status === "error" ? "error" : "idle",
+      activeBridge?.abortRequested || activeBridge?.session.status !== "error"
+        ? "idle"
+        : "error",
     );
+    if (activeBridge) activeBridge.abortRequested = false;
     // Settlement must remain observable even if provider credential resolution
     // for the deferred model is slow. The server-side pending-model gate keeps
     // queued prompts blocked until the following model update succeeds.
@@ -1954,7 +1982,9 @@ export default function webSessions(pi: ExtensionAPI): void {
       send(bridge, {
         type: "agent.history",
         sessionId: bridge.session.id,
-        entries: boundedWebHistory(ctx.sessionManager.buildContextEntries()),
+        // Send raw active-branch entries so clear-boundary compactions retain
+        // the transcript before the boundary in the web projection.
+        entries: boundedWebHistory(ctx.sessionManager.getBranch()),
       } satisfies AgentHistoryMessage);
       endBridgeCompaction(bridge, {
         aborted: false,

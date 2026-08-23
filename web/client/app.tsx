@@ -14,6 +14,7 @@ import { PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { agentEndTerminalNotice } from "../assistant-message";
+import { isWebClearCommand } from "../clear-command";
 import {
   includeWebCompactCommand,
   parseWebCompactCommand,
@@ -66,10 +67,6 @@ import {
 } from "./app-preferences";
 import { NewSessionDialog } from "./components/new-session-dialog";
 import {
-  isQueuedFollowUpResponse,
-  shouldShowOptimisticPrompt,
-} from "./composer-send";
-import {
   DeleteSessionDialog,
   ForkSessionDialog,
   RenameSessionDialog,
@@ -80,6 +77,10 @@ import {
   SidebarFilterButton,
 } from "./components/session-sidebar";
 import { Button } from "./components/ui/button";
+import {
+  isQueuedFollowUpResponse,
+  shouldShowOptimisticPrompt,
+} from "./composer-send";
 import { assertClientPromptPayloadFits } from "./image-payload";
 import { cn } from "./lib/utils";
 import {
@@ -611,6 +612,11 @@ export function App() {
                   )
                 ? immediateOptimisticId
                 : `optimistic-queued-${item.id}`;
+          const queuedOptimisticIds = new Set([
+            optimisticId,
+            immediateOptimisticId,
+            `optimistic-queued-${item.id}`,
+          ]);
           if (event.phase === "started") {
             // Atomically move the follow-up out of the editable queue and into the
             // normal transcript before the server asks Pi to begin its turn.
@@ -643,9 +649,12 @@ export function App() {
               entriesRef.current = next;
               setEntries(next);
             }
-          } else if (event.phase === "failed") {
+          } else if (event.phase === "completed" || event.phase === "failed") {
+            // Control commands do not produce an authoritative user message.
+            // Remove their optimistic queue bubble when delivery completes (or
+            // when a normal rejection rolls it back).
             const next = entriesRef.current.filter(
-              (entry) => entry.id !== optimisticId,
+              (entry) => !entry.id || !queuedOptimisticIds.has(entry.id),
             );
             entriesRef.current = next;
             setEntries(next);
@@ -1055,10 +1064,14 @@ export function App() {
         selectedSession?.status,
       );
       const queuedFollowUp = !showOptimisticPrompt;
-      const worktreeCommand = /^\/worktree(?:\s|$)/.test(message.trim());
+      const normalizedMessage = message.trim();
+      const clearCommand = isWebClearCommand(normalizedMessage);
+      const reloadCommand = isWebReloadCommand(normalizedMessage);
+      const worktreeCommand = /^\/worktree(?:\s|$)/.test(normalizedMessage);
       const compactCommand = parseWebCompactCommand(message);
       const controlCommand =
-        isWebReloadCommand(message) ||
+        clearCommand ||
+        reloadCommand ||
         compactCommand !== undefined ||
         worktreeCommand;
       const optimisticallyWorking =
@@ -1195,7 +1208,7 @@ export function App() {
         // exclusively in the queue until web_queue_delivery starts.
         return;
       }
-      if (isWebReloadCommand(message)) {
+      if (clearCommand || reloadCommand) {
         const next = entriesRef.current.filter(
           (entry) => entry.id !== optimisticId,
         );

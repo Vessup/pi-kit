@@ -40,6 +40,7 @@
   },
   "pi": {
     "extensions": [
+      "./extensions/clear-context.ts",
       "./extensions/model-order.ts",
       "./extensions/session-footer.ts",
       "./extensions/pr-footer.ts",

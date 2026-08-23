@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { isAutoModelReference } from "../model-status.js";
 import {
   agentEndTerminalNotice,
   assistantTerminalNotice,
 } from "../assistant-message.js";
-import { messagesToWebHistory } from "../history.js";
+import { isAutoModelReference } from "../model-status.js";
 import type {
   ServerEventMessage,
   ServerHistoryMessage,
@@ -211,6 +210,7 @@ export function createManagedSessionLauncher(options: {
         record.updatedAt = Date.now();
         updateSubagentsFromToolEvent(record, event);
         if (event.type === "agent_start" || event.type === "turn_start") {
+          record.abortRequested = false;
           record.agentStartGeneration = (record.agentStartGeneration ?? 0) + 1;
           markAgentActivity(record);
           cancelQueueSettleFallback(record);
@@ -268,7 +268,10 @@ export function createManagedSessionLauncher(options: {
         if (event.type === "agent_end" && !record.compaction) {
           markAgentSettling(record);
           record.status =
-            agentEndTerminalNotice(event)?.kind === "error" ? "error" : "idle";
+            record.abortRequested ||
+            agentEndTerminalNotice(event)?.kind !== "error"
+              ? "idle"
+              : "error";
           record.agentRunning = false;
           scheduleQueueSettleFallback(record);
         }
@@ -305,8 +308,10 @@ export function createManagedSessionLauncher(options: {
           // Pi emits agent_settled only when no retry, compaction, or internal
           // follow-up remains. It is authoritative even when an interrupted
           // overflow compaction last advertised willRetry=true.
-          if (record.status !== "error") record.status = "idle";
+          if (record.abortRequested || record.status !== "error")
+            record.status = "idle";
           record.agentRunning = false;
+          record.abortRequested = false;
           const deferredModelSelection =
             router.flushPendingModelSelection(record);
           if (deferredModelSelection) {
@@ -364,14 +369,14 @@ export function createManagedSessionLauncher(options: {
             // notice can wait for it before broadcasting; otherwise the notice
             // would be wiped by this history replacement on subscribed clients.
             const refresh: Promise<void> = runtimeSession
-              .getMessages()
-              .then(({ messages }) => {
+              .getWebHistory()
+              .then((history) => {
                 if (
                   record.managed !== runtimeSession ||
                   runtime.sessions.get(record.id) !== record
                 )
                   return;
-                replaceRecordHistory(record, messagesToWebHistory(messages));
+                replaceRecordHistory(record, history);
                 broadcastToSessionClients(record.id, {
                   type: "server.history",
                   sessionId: record.id,
@@ -437,10 +442,7 @@ export function createManagedSessionLauncher(options: {
         runtime.sessions.set(record.id, record);
       }
       try {
-        replaceRecordHistory(
-          record,
-          messagesToWebHistory((await managed.getMessages()).messages),
-        );
+        replaceRecordHistory(record, await managed.getWebHistory());
       } catch {
         // A failed context request must not publish a blank active resume. Read only
         // a bounded suffix instead of hydrating the append-only session archive.

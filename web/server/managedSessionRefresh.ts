@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { messagesToWebHistory } from "../history.js";
 import { replacementFromEntries } from "../worktree-replacement.js";
 import type { ClientBroadcast } from "./clientBroadcast.js";
 import { preserveRetryAroundQuiescence } from "./queue-mutation.js";
@@ -279,10 +278,7 @@ export function createManagedSessionRefresh(options: {
               activityGeneration,
             );
             try {
-              replaceRecordHistory(
-                record,
-                messagesToWebHistory((await managed.getMessages()).messages),
-              );
+              replaceRecordHistory(record, await managed.getWebHistory());
             } catch {
               // Keep the last complete bounded history snapshot.
             }
@@ -359,9 +355,8 @@ export function createManagedSessionRefresh(options: {
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const basePath =
-        entry.parentPath ?? (typeof entry.path === "string"
-          ? entry.path
-          : sessionsDir);
+        entry.parentPath ??
+        (typeof entry.path === "string" ? entry.path : sessionsDir);
       const path = join(basePath, entry.name);
       const match = path.match(/^(.*\.jsonl)\.replaced-[0-9a-f-]+\.tmp$/i);
       if (match) tombstones.push({ tombstone: path, source: match[1] });

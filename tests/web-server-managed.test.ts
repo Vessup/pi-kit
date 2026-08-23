@@ -8,9 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  join,
-} from "node:path";
+import { join } from "node:path";
 import {
   browserSocket,
   sessionCommand,
@@ -360,4 +358,3 @@ test("managed RPC requests fail within the configured bound when Pi wedges", asy
     "RPC command get_state timed out after 50ms",
   );
 }, 10_000);
-

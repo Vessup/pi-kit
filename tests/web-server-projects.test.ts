@@ -151,4 +151,3 @@ test("Git projects expose checkout roots for submodules and bare repositories", 
     await realpath(bareRepository),
   );
 });
-

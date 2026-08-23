@@ -11,19 +11,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  dirname,
-  join,
-} from "node:path";
+import { dirname, join } from "node:path";
 import type { WebSession } from "../web/protocol.ts";
 import {
   createWebWorktree,
   WORKTREE_SESSION_ENTRY,
 } from "../web/server/worktrees.ts";
-import {
-  browserSocket,
-  waitForState,
-} from "./web-server-test-helpers.ts";
+import { browserSocket, waitForState } from "./web-server-test-helpers.ts";
 
 let child: Bun.Subprocess | undefined;
 let evictedDaemon: Bun.Subprocess | undefined;
@@ -927,4 +921,3 @@ for await (const line of lines) {
     base.session.id,
   ]);
 }, 15_000);
-

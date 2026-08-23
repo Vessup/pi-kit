@@ -1,19 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-  mkdir,
-  mkdtemp,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  dirname,
-  join,
-} from "node:path";
-import {
-  browserSocket,
-  waitForState,
-} from "./web-server-test-helpers.ts";
+import { dirname, join } from "node:path";
+import { browserSocket, waitForState } from "./web-server-test-helpers.ts";
 
 let child: Bun.Subprocess | undefined;
 let evictedDaemon: Bun.Subprocess | undefined;

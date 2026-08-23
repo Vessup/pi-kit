@@ -1,12 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import {
-  mkdtemp,
-  rm,
-} from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  join,
-} from "node:path";
+import { join } from "node:path";
 import {
   browserSocket,
   semanticHistory,
@@ -373,6 +368,188 @@ test("failed native compactions do not announce completion", async () => {
   expect(result.success).toBe(false);
   expect(result.error).toBe("Summarization failed: Connection error.");
   expect(result.completionNotice).toBeUndefined();
+  agent.close();
+}, 10_000);
+
+test("native sessions route web clear and announce completion", async () => {
+  tempDir = await mkdtemp(join(tmpdir(), "pi-kit-native-clear-test-"));
+  const statePath = join(tempDir, "server.json");
+  child = Bun.spawn({
+    cmd: ["bun", "run", "web/server/index.ts"],
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      PI_WEB_PORT: "0",
+      PI_WEB_ROOT: process.cwd(),
+      PI_WEB_STATE_FILE: statePath,
+      PI_CODING_AGENT_DIR: join(tempDir, "pi-agent"),
+    },
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const { port } = await waitForState(statePath, child);
+  const sessionId = `clear-${crypto.randomUUID()}`;
+  const socketUrl = `ws://127.0.0.1:${port}`;
+  const agent = new WebSocket(`${socketUrl}/ws/agent`);
+  await new Promise<void>((resolve, reject) => {
+    agent.onopen = () => {
+      agent.send(
+        JSON.stringify({
+          type: "agent.hello",
+          session: {
+            id: sessionId,
+            cwd: tempDir,
+            status: "idle",
+            source: "tui",
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            messageCount: 0,
+          },
+          entries: [],
+        }),
+      );
+      resolve();
+    };
+    agent.onerror = () => reject(new Error("clear agent websocket failed"));
+  });
+
+  const routed = new Promise<string>((resolve, reject) => {
+    const timeout = setTimeout(
+      () => reject(new Error("clear command was not routed to native Pi")),
+      3_000,
+    );
+    agent.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        command?: { type?: string };
+      };
+      if (
+        message.type !== "agent.command" ||
+        !message.requestId ||
+        message.command?.type !== "clear"
+      )
+        return;
+      clearTimeout(timeout);
+      resolve(message.requestId);
+    };
+  });
+  const result = new Promise<{
+    response: unknown;
+    completion: string | undefined;
+  }>((resolve, reject) => {
+    const client = browserSocket(`${socketUrl}/ws/client`);
+    const requestId = crypto.randomUUID();
+    let sent = false;
+    let response: unknown;
+    let completion: string | undefined;
+    const timeout = setTimeout(() => {
+      client.close();
+      reject(new Error("native clear response timed out"));
+    }, 5_000);
+    const finish = () => {
+      if (response === undefined || completion === undefined) return;
+      clearTimeout(timeout);
+      client.close();
+      resolve({ response, completion });
+    };
+    client.onopen = () => client.send(JSON.stringify({ type: "client.hello" }));
+    client.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        success?: boolean;
+        data?: unknown;
+        error?: string;
+        event?: {
+          type?: string;
+          message?: { content?: Array<{ type?: string; text?: string }> };
+        };
+      };
+      if (message.type === "server.snapshot")
+        client.send(JSON.stringify({ type: "client.subscribe", sessionId }));
+      if (message.type === "server.history" && !sent) {
+        sent = true;
+        client.send(
+          JSON.stringify({
+            type: "client.prompt",
+            requestId,
+            sessionId,
+            message: "/clear",
+            images: [],
+          }),
+        );
+      }
+      if (
+        message.type === "server.event" &&
+        message.event?.type === "message_end"
+      ) {
+        completion = message.event.message?.content?.find(
+          (part) => part.type === "text",
+        )?.text;
+        finish();
+      }
+      if (message.type !== "server.response" || message.requestId !== requestId)
+        return;
+      if (!message.success) {
+        clearTimeout(timeout);
+        client.close();
+        reject(new Error(message.error ?? "native clear failed"));
+        return;
+      }
+      response = message.data;
+      finish();
+    };
+  });
+  const requestId = await routed;
+  agent.send(
+    JSON.stringify({
+      type: "agent.response",
+      requestId,
+      success: true,
+      data: { cleared: true },
+    }),
+  );
+  expect(await result).toEqual({
+    response: { cleared: true },
+    completion: "Context cleared.",
+  });
+  const invalidClear = new Promise<string>((resolve, reject) => {
+    const client = browserSocket(`${socketUrl}/ws/client`);
+    const requestId = crypto.randomUUID();
+    const timeout = setTimeout(() => {
+      client.close();
+      reject(new Error("invalid clear response timed out"));
+    }, 3_000);
+    client.onopen = () => client.send(JSON.stringify({ type: "client.hello" }));
+    client.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type?: string;
+        requestId?: string;
+        success?: boolean;
+        error?: string;
+      };
+      if (message.type === "server.snapshot") {
+        client.send(
+          JSON.stringify({
+            type: "client.prompt",
+            requestId,
+            sessionId,
+            message: "/clear unexpected",
+            images: [],
+          }),
+        );
+        return;
+      }
+      if (message.type !== "server.response" || message.requestId !== requestId)
+        return;
+      clearTimeout(timeout);
+      client.close();
+      if (message.success) reject(new Error("invalid clear was accepted"));
+      else resolve(message.error ?? "");
+    };
+  });
+  await expect(invalidClear).resolves.toBe("/clear does not accept arguments");
   agent.close();
 }, 10_000);
 

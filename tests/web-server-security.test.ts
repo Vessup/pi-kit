@@ -218,9 +218,9 @@ test("Bun web server keeps tokenless clients inside localhost and same-origin tr
   const registrationDeadline = Date.now() + 3_000;
   let registered = false;
   while (Date.now() < registrationDeadline) {
-    const catalog = (await fetch(
-      `http://127.0.0.1:${port}/api/sessions`,
-    ).then((response) => response.json())) as {
+    const catalog = (await fetch(`http://127.0.0.1:${port}/api/sessions`).then(
+      (response) => response.json(),
+    )) as {
       sessions: Array<{ id: string }>;
     };
     if (catalog.sessions.some((session) => session.id === sessionId)) {
@@ -255,4 +255,3 @@ test("Bun web server keeps tokenless clients inside localhost and same-origin tr
   ).toEqual(["working", "idle", "idle"]);
   agent.close();
 }, 15_000);
-

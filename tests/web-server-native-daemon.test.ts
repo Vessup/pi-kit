@@ -8,9 +8,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import {
-  join,
-} from "node:path";
+import { join } from "node:path";
 import type { ServerStateFile } from "../web/protocol.ts";
 import {
   sessionCommand,

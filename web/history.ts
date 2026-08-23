@@ -81,6 +81,9 @@ export function compactionSummaryHistoryEntry(
     id: `web-compaction-${typeof entry.id === "string" ? entry.id : fallbackIndex}`,
     parentId: null,
     timestamp,
+    ...(isClearBoundaryCompaction(entry)
+      ? { details: { clearContextBoundary: true } }
+      : {}),
     message: {
       role: "assistant",
       content: [
@@ -91,18 +94,34 @@ export function compactionSummaryHistoryEntry(
   };
 }
 
+function isClearBoundaryCompaction(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  if (entry.type === "compaction")
+    return (
+      isRecord(entry.details) && entry.details.clearContextBoundary === true
+    );
+  return (
+    entry.type === "message" &&
+    isRecord(entry.details) &&
+    entry.details.clearContextBoundary === true
+  );
+}
+
 export function boundedWebHistory(
   entries: readonly unknown[],
   options: { maxBytes?: number; maxEntries?: number } = {},
 ): unknown[] {
   const maxBytes = options.maxBytes ?? WEB_HISTORY_MAX_BYTES;
   const maxEntries = options.maxEntries ?? WEB_HISTORY_MAX_ENTRIES;
+  const preserveTranscript = entries.some(isClearBoundaryCompaction);
   let source = entries;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (isRecord(entry) && entry.type === "compaction") {
-      source = [entry, ...entries.slice(index + 1)];
-      break;
+  if (!preserveTranscript) {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (isRecord(entry) && entry.type === "compaction") {
+        source = [entry, ...entries.slice(index + 1)];
+        break;
+      }
     }
   }
   const visible = source.flatMap((entry, index) => {
@@ -112,24 +131,28 @@ export function boundedWebHistory(
     }
     return isRecord(entry) && entry.type === "message" ? [entry] : [];
   });
-  const summary = visible.find(
-    (entry) =>
+  let summary: RecordValue | undefined;
+  for (let index = visible.length - 1; index >= 0; index -= 1) {
+    const entry = visible[index];
+    if (
       isRecord(entry) &&
       typeof entry.id === "string" &&
-      entry.id.startsWith("web-compaction-"),
-  );
+      entry.id.startsWith("web-compaction-")
+    ) {
+      summary = entry;
+      break;
+    }
+  }
   const sanitizedSummary = summary
     ? sanitizedEntry(summary, maxBytes)
     : undefined;
-  const selected: unknown[] = [];
-  let bytes =
-    2 +
-    (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes
-      ? sanitizedSummary.bytes + 1
-      : 0);
-  const availableEntries =
-    maxEntries -
-    (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes ? 1 : 0);
+  const selected: Array<{ entry: unknown; index: number }> = [];
+  const summaryForOutput =
+    sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes
+      ? sanitizedSummary
+      : undefined;
+  let bytes = 2 + (summaryForOutput ? summaryForOutput.bytes + 1 : 0);
+  const availableEntries = maxEntries - (summaryForOutput ? 1 : 0);
   for (
     let index = visible.length - 1;
     index >= 0 && selected.length < availableEntries;
@@ -139,13 +162,21 @@ export function boundedWebHistory(
     if (entry === summary) continue;
     const sanitized = sanitizedEntry(entry, maxBytes);
     if (!sanitized || sanitized.bytes + bytes > maxBytes) continue;
-    selected.push(sanitized.entry);
+    selected.push({ entry: sanitized.entry, index });
     bytes += sanitized.bytes + 1;
   }
   selected.reverse();
-  if (sanitizedSummary && sanitizedSummary.bytes + 2 <= maxBytes)
-    selected.unshift(sanitizedSummary.entry);
-  return selected;
+  if (summaryForOutput) {
+    const summaryIndex = visible.indexOf(summary as RecordValue);
+    const insertionIndex = selected.findIndex(
+      ({ index }) => index > summaryIndex,
+    );
+    selected.splice(insertionIndex < 0 ? selected.length : insertionIndex, 0, {
+      entry: summaryForOutput.entry,
+      index: summaryIndex,
+    });
+  }
+  return selected.map(({ entry }) => entry);
 }
 
 export function webHistoryByteLength(entries: readonly unknown[]): number {
