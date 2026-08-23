@@ -16,6 +16,12 @@ import {
   resolveSessionProject,
 } from "../web/server/projects.ts";
 
+const gitEnv = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_SYSTEM: "/dev/null",
+};
+
 let tempDir: string | undefined;
 afterEach(async () => {
   if (tempDir) {
@@ -101,13 +107,17 @@ test("linked Git worktrees resolve to the same sidebar project", async () => {
   tempDir = await mkdtemp(join(tmpdir(), "pi-kit-project-test-"));
   const repository = join(tempDir, "project");
   const worktree = join(tempDir, "project-feature");
-  await Bun.$`git init -q ${repository}`;
-  await Bun.$`git -C ${repository} config user.name test`;
-  await Bun.$`git -C ${repository} config user.email test@example.com`;
+  await Bun.$`git init -q ${repository}`.env(gitEnv);
+  await Bun.$`git -C ${repository} config user.name test`.env(gitEnv);
+  await Bun.$`git -C ${repository} config user.email test@example.com`.env(
+    gitEnv,
+  );
   await Bun.write(join(repository, "README.md"), "test\n");
-  await Bun.$`git -C ${repository} add README.md`;
-  await Bun.$`git -C ${repository} commit -qm initial`;
-  await Bun.$`git -C ${repository} worktree add -q -b feature ${worktree}`;
+  await Bun.$`git -C ${repository} add README.md`.env(gitEnv);
+  await Bun.$`git -C ${repository} commit -qm initial`.env(gitEnv);
+  await Bun.$`git -C ${repository} worktree add -q -b feature ${worktree}`.env(
+    gitEnv,
+  );
   clearSessionProjectCache();
   const mainProject = resolveSessionProject(repository);
   const worktreeProject = resolveSessionProject(worktree);
@@ -124,15 +134,17 @@ test("Git projects expose checkout roots for submodules and bare repositories", 
   const submodule = join(repository, "nested");
   const bareRepository = join(tempDir, "archive.git");
   for (const path of [repository, childRepository]) {
-    await Bun.$`git init -q ${path}`;
-    await Bun.$`git -C ${path} config user.name test`;
-    await Bun.$`git -C ${path} config user.email test@example.com`;
+    await Bun.$`git init -q ${path}`.env(gitEnv);
+    await Bun.$`git -C ${path} config user.name test`.env(gitEnv);
+    await Bun.$`git -C ${path} config user.email test@example.com`.env(gitEnv);
     await Bun.write(join(path, "README.md"), "test\n");
-    await Bun.$`git -C ${path} add README.md`;
-    await Bun.$`git -C ${path} commit -qm initial`;
+    await Bun.$`git -C ${path} add README.md`.env(gitEnv);
+    await Bun.$`git -C ${path} commit -qm initial`.env(gitEnv);
   }
-  await Bun.$`git -c protocol.file.allow=always -C ${repository} submodule add -q ${childRepository} nested`;
-  await Bun.$`git init -q --bare ${bareRepository}`;
+  await Bun.$`git -c protocol.file.allow=always -C ${repository} submodule add -q ${childRepository} nested`.env(
+    gitEnv,
+  );
+  await Bun.$`git init -q --bare ${bareRepository}`.env(gitEnv);
   clearSessionProjectCache();
   expect(resolveSessionProject(submodule).root).toBe(await realpath(submodule));
   expect(resolveSessionProject(bareRepository).root).toBe(

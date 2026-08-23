@@ -198,7 +198,7 @@ test("TUI metadata changes update every connected web catalog", async () => {
   });
   let observedWorking = false;
   let observedCompaction = false;
-  let timeout: ReturnType<typeof setTimeout>;
+  let timeout!: ReturnType<typeof setTimeout>;
   const timedOut = new Promise<never>((_resolve, reject) => {
     timeout = setTimeout(() => {
       client.close();
@@ -477,15 +477,19 @@ for await (const line of lines) {
       body: JSON.stringify({ cwd: project }),
     });
     const startupDeadline = Date.now() + 2_000;
+    let startupObserved = false;
     while (Date.now() < startupDeadline) {
       try {
-        if ((await readFile(startupStartedFile, "utf8")) === "started") break;
+        if ((await readFile(startupStartedFile, "utf8")) === "started") {
+          startupObserved = true;
+          break;
+        }
       } catch {
         // The fake runtime has not received its first startup request yet.
       }
       await Bun.sleep(10);
     }
-    expect(await readFile(startupStartedFile, "utf8")).toBe("started");
+    expect(startupObserved).toBe(true);
     const provisionalCatalog = (await fetch(
       `http://127.0.0.1:${port}/api/sessions`,
     ).then((result) => result.json())) as { sessions: Array<{ cwd: string }> };

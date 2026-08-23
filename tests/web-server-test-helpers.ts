@@ -94,13 +94,17 @@ export function sessionCommand(
   });
 }
 
-export function semanticHistory(url: string, sessionId: string): Promise<unknown[]> {
+export function semanticHistory(
+  url: string,
+  sessionId: string,
+  timeoutMs = 3_000,
+): Promise<unknown[]> {
   return new Promise((resolve, reject) => {
     const socket = browserSocket(url);
     const timeout = setTimeout(() => {
       socket.close();
       reject(new Error("semantic history test timed out"));
-    }, 3_000);
+    }, timeoutMs);
     socket.onopen = () => socket.send(JSON.stringify({ type: "client.hello" }));
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(String(data)) as {
@@ -518,6 +522,7 @@ export async function steerQueuedFollowUpNow(
   let deliveryStarted = false;
   let deliveryStartedWhenPrompted = false;
   let behavior: string | undefined;
+  let finish = () => {};
   agent.onmessage = ({ data }) => {
     const message = JSON.parse(String(data)) as {
       type?: string;
@@ -539,6 +544,7 @@ export async function steerQueuedFollowUpNow(
         success: true,
       }),
     );
+    finish();
   };
   return await new Promise((resolve, reject) => {
     const socket = browserSocket(url);
@@ -551,7 +557,7 @@ export async function steerQueuedFollowUpNow(
       socket.close();
       reject(new Error("immediate queued steer timed out"));
     }, 10_000);
-    const finish = () => {
+    finish = () => {
       if (!steerSucceeded || !queueCleared || !behavior) return;
       clearTimeout(timeout);
       socket.close();
@@ -1324,48 +1330,26 @@ export function waitForSemanticHistory(
   url: string,
   sessionId: string,
 ): Promise<unknown[]> {
-  return new Promise((resolve, reject) => {
-    const socket = browserSocket(url);
-    const timeout = setTimeout(() => {
-      socket.close();
-      reject(new Error("semantic history timed out"));
-    }, 10_000);
-    socket.onopen = () => socket.send(JSON.stringify({ type: "client.hello" }));
-    socket.onmessage = ({ data }) => {
-      const message = JSON.parse(String(data)) as {
-        type?: string;
-        sessionId?: string;
-        entries?: unknown[];
-      };
-      if (message.type === "server.snapshot")
-        socket.send(JSON.stringify({ type: "client.subscribe", sessionId }));
-      if (
-        message.type === "server.history" &&
-        message.sessionId === sessionId
-      ) {
-        clearTimeout(timeout);
-        socket.close();
-        resolve(message.entries ?? []);
-      }
-    };
-    socket.onerror = () => {
-      clearTimeout(timeout);
-      reject(new Error("semantic websocket failed"));
-    };
-  });
+  return semanticHistory(url, sessionId, 10_000);
 }
 
 export async function waitForMirroredSession(port: number): Promise<string> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
-    const response = await fetch(`http://127.0.0.1:${port}/api/sessions`);
-    const payload = (await response.json()) as {
-      sessions: Array<{ id: string; source: string; status: string }>;
-    };
-    const session = payload.sessions.find(
-      (item) => item.source === "tui" && item.status !== "offline",
-    );
-    if (session) return session.id;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/sessions`);
+      if (response.ok) {
+        const payload = (await response.json()) as {
+          sessions: Array<{ id: string; source: string; status: string }>;
+        };
+        const session = payload.sessions.find(
+          (item) => item.source === "tui" && item.status !== "offline",
+        );
+        if (session) return session.id;
+      }
+    } catch {
+      // The daemon may not answer yet; retry until the deadline.
+    }
     await Bun.sleep(50);
   }
   throw new Error("native Pi session did not register with the web server");

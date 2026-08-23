@@ -456,8 +456,15 @@ test("restored uncertain delivery is never automatic and requires explicit recon
       }
       if (frame.requestId === "ordinary" && frame.success === false) {
         rejected = true;
-        await rm(queuePath, { force: true });
-        await mkdir(queuePath);
+        try {
+          await rm(queuePath, { recursive: true, force: true });
+          await mkdir(queuePath);
+        } catch (error) {
+          clearTimeout(timeout);
+          socket.close();
+          reject(error);
+          return;
+        }
         socket.send(
           JSON.stringify({
             type: "client.command",

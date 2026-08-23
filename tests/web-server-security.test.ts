@@ -215,7 +215,21 @@ test("Bun web server keeps tokenless clients inside localhost and same-origin tr
     };
     agent.onerror = () => reject(new Error("native agent websocket failed"));
   });
-  await Bun.sleep(25);
+  const registrationDeadline = Date.now() + 3_000;
+  let registered = false;
+  while (Date.now() < registrationDeadline) {
+    const catalog = (await fetch(
+      `http://127.0.0.1:${port}/api/sessions`,
+    ).then((response) => response.json())) as {
+      sessions: Array<{ id: string }>;
+    };
+    if (catalog.sessions.some((session) => session.id === sessionId)) {
+      registered = true;
+      break;
+    }
+    await Bun.sleep(10);
+  }
+  expect(registered).toBe(true);
   const history = await semanticHistory(
     `ws://127.0.0.1:${port}/ws/client`,
     sessionId,

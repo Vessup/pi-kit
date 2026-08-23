@@ -132,6 +132,10 @@ test("sessions deleted from the TUI are removed from the live web catalog", asyn
   const ready = new Promise<void>((resolve) => {
     resolveReady = resolve;
   });
+  let resolveSnapshotHasSession!: (hasSession: boolean) => void;
+  const snapshotHasSession = new Promise<boolean>((resolve) => {
+    resolveSnapshotHasSession = resolve;
+  });
   const removed = new Promise<void>((resolve) => {
     resolveRemoved = resolve;
   });
@@ -144,9 +148,9 @@ test("sessions deleted from the TUI are removed from the live web catalog", asyn
       sessions?: Array<{ id: string }>;
     };
     if (message.type === "server.snapshot") {
-      expect(
-        message.sessions?.some((session) => session.id === sessionId),
-      ).toBe(true);
+      resolveSnapshotHasSession(
+        message.sessions?.some((session) => session.id === sessionId) ?? false,
+      );
       observer.send(
         JSON.stringify({ type: "client.subscribe", sessionId: survivorId }),
       );
@@ -160,6 +164,7 @@ test("sessions deleted from the TUI are removed from the live web catalog", asyn
       resolveRemoved();
   };
   await ready;
+  expect(await snapshotHasSession).toBe(true);
 
   // Pi's built-in /resume selector deletes the JSONL directly, outside the web API.
   await rm(sessionFile);
