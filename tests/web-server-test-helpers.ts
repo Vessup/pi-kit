@@ -1337,7 +1337,9 @@ export async function waitForMirroredSession(port: number): Promise<string> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/api/sessions`);
+      const response = await fetch(`http://127.0.0.1:${port}/api/sessions`, {
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+      });
       if (response.ok) {
         const payload = (await response.json()) as {
           sessions: Array<{ id: string; source: string; status: string }>;
